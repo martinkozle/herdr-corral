@@ -3,7 +3,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
-import { agents, terminals, spaces, panes, machines, theme, run, exec, hc, props, layout, closeOverlay, nextCommand, knownAgents, watchFolder, focused, shared, setShared, readTextFile } from "herdr";
+import { agents, terminals, spaces, panes, machines, theme, run, exec, hc, props, layout, closeOverlay, nextCommand, knownAgents, watchFolder, focused, shared, setShared, readTextFile, settings } from "herdr";
 import { Store, newId, DIR } from "./store.js";
 import { Cache, warmth, warmthColor, prLinks, prLabel, linkGroup, repoOf, groupUrl } from "./cache.js";
 import { Codex } from "./codex.js";
@@ -11,11 +11,20 @@ import { GhPrs } from "./gh.js";
 
 const ICONS = "mods/workspace-chrome";
 const COL_W = 280;
+const GAP = 6;        // between cards in a column
+// Autoscroll while dragging: within EDGE px of the columns area's left or right side, or of a column's top
+// or bottom, the board (or that column) scrolls, faster nearer the edge: from 2 up to AUTO_MAX px a frame.
+const EDGE = 48;
+const AUTO_MAX = 18;
+const FRAME = 16;     // ms between autoscroll steps
+// Event positions and on_size_change sizes are window px; what we write (.w(280), our scroll offsets) is
+// scaled by the zoom. Divide by this, read live (the zoom can change), before mixing the two.
+const zoom = () => Number(settings()?.zoom) || 1;
 const INBOX = "inbox";
 const CUSTOM = "__custom";
 // In notes and the first message, Enter saves / launches and Shift+Enter is a new line, as in Claude Code.
 // Bump on every change: shown in the header and the ? bar, to see which build is running.
-const BUILD = "0.1.17";
+const BUILD = "0.1.18";
 
 // Demo mode, for screenshots: with corral/demo.json present the board shows that file's board, spaces and
 // agents instead of the real ones, and saves, labels and polls nothing. See RECIPE "Demo mode".
@@ -65,7 +74,15 @@ function flip(to, refocus = true) {
   const child = to ?? (stack.active === "board" ? "main" : "board");
   run("layout.select", { stack: "corral-view", child });
   // The keyboard follows: the board takes it when it renders next; the terminals get their focused pane back.
-  if (child === "board") setShared("corral.focusAt", Date.now());
+  if (child === "board") {
+    setShared("corral.focusAt", Date.now());
+    // The agent you were on, for the board to select when it shows: read now, while the terminal pane is
+    // still the focused one (shared, because this runs in the Board button's copy).
+    // No window id in the API: the focused space and tab stand for this window (the board isn't a pane, so
+    // they stay the same once it shows), and another window's board, focused elsewhere, ignores it.
+    const f = focused();
+    setShared("corral.from", { at: Date.now(), ids: f ? [f.agent, f.shown, f.terminal].filter(Boolean) : [], space: f?.space, tab: f?.tab });
+  }
   // A plain switch back gives the keyboard to the focused pane; callers that just focused an agent pass
   // refocus = false, or this would focus the previous pane again (focused() hasn't caught up yet).
   else if (refocus) { const f = focused(); if (f?.pane) run("pane.focus", { pane: f.pane }); }
@@ -181,6 +198,13 @@ export default class Board extends View {
     this.press = null;     // a press that may become a drag
     this.drag = null;
     this.over = null;      // where a drag would land: { col, index } or { task }
+    // Each column scrolls vertically by our own offset: a ScrollHandle can reveal a child and read the offset
+    // but not set one, and autoscroll needs to move a column a few px a frame. Offsets, content and viewport
+    // heights, card heights, all in written px.
+    this.scrollY = new Map(); // column id → px
+    this.contentH = new Map();
+    this.bodyH = new Map();
+    this.cardH = new Map();   // card (or draft-<column>) → px
     this.bar = null;       // the bottom prompt: confirm, move picker or help
     this.known = {};       // knownAgents per machine
     this.launch = null;    // the open card's launch form
@@ -194,7 +218,7 @@ export default class Board extends View {
     this.filterState = this.input("Filter tasks  ( / )", "", (s) => { this.filter = s.value().toLowerCase(); });
     this.filter = "";
     // The 30s tick waits for this: in demo mode it must never touch the real board.
-    this.ready = new Promise((resolve) => { this.isReady = resolve; });
+    this.ready = new Promise((resolve) => { this.isReady = () => { this.loaded = true; resolve(); }; });
     cx.spawn(async (cx) => {
       const demo = await readTextFile(`${DIR()}/demo.json`).catch(() => null);
       if (demo) {
@@ -520,7 +544,7 @@ export default class Board extends View {
         const x = b.tasks.find((t) => t.id === taskId)?.agents.find((a) => a.address === row.address && a.session === row.session);
         if (x) { x.address = out.terminal; x.space = space.id; x.started = Date.now(); }
       });
-      this.press = this.drag = this.over = null;
+      this.press = this.drag = this.over = this.outside = null;
       run("pane.focus", { terminal: out.terminal });
       if (props()?.overlay) closeOverlay(props().overlay);
       else flip("main", false);
@@ -767,7 +791,7 @@ export default class Board extends View {
       });
       L.busy = false;
       this.open = null;
-      this.press = this.drag = this.over = null;
+      this.press = this.drag = this.over = this.outside = null;
       run("pane.focus", { terminal: out.terminal });
       if (props()?.overlay) closeOverlay(props().overlay);
       else flip("main", false);
@@ -850,7 +874,7 @@ export default class Board extends View {
 
   goTo(a) {
     // The release happens in another view: forget the press, or coming back starts a drag.
-    this.press = this.drag = this.over = null;
+    this.press = this.drag = this.over = this.outside = null;
     run("pane.focus", { pane: a.pane });
     if (props()?.overlay) closeOverlay(props().overlay);
     else flip("main", false);
@@ -960,9 +984,13 @@ export default class Board extends View {
 
   key(e, cx) {
     const k = e.keystroke;
+    // Esc during a drag (or a press about to become one) ends it, nothing dropped.
+    if (k === "escape" && (this.drag || this.press)) { this.endDrag(); cx.notify(); return; }
     // Whatever a key selects is scrolled into view (render does it, once the columns are known). Not on a
     // click: the board would jump under the mouse as a drag starts.
     this.reveal = true;
+    // The card too, but not for keys typed into a box (a tall card being edited would jump to its top).
+    this.revealCard = this.typing ? 0 : Date.now();
     if (this.typing) {
       if (k === "escape") {
         // Esc on notes: unchanged closes; changed asks before discarding (a long note mustn't be lost to a
@@ -1228,6 +1256,7 @@ export default class Board extends View {
           cx.stop_propagation();
           this.focus.focus();
           here();
+          this.revealCard = 0;
           this.press = { kind: "agent", from: taskId, id: row.address, x: e.position.x, y: e.position.y, dx: e.local_position?.x ?? 0, dy: e.local_position?.y ?? 0, title: agentName(a) };
           cx.notify();
         })
@@ -1321,10 +1350,222 @@ export default class Board extends View {
 
   // Hover bookkeeping shared by cards and column bodies while dragging.
   track(e, over, cx) {
+    if (!this.backOnBoard(e)) { cx.notify(); return; }
     this.mouse = e.position;
     if (this.press && !this.drag && Math.abs(e.position.x - this.press.x) + Math.abs(e.position.y - this.press.y) > 4) this.drag = true;
     if (this.drag) { this.over = over; cx.notify(); }
-    cx.stop_propagation();
+    // Not stopped: the columns area above notes where it is (for autoscroll); this tells the column body and
+    // the board that the target is already set.
+    this.moveTracked = true;
+  }
+
+  // Where a drop on this card would land, with the pointer `local` px below its top (of `h`): an Inbox entry
+  // or agent row over a task's middle half joins it, else the spot above or below the card.
+  cardOver(col, item, i, local, h) {
+    const attach = (this.press?.kind === "inbox" || this.press?.kind === "agent") && item.kind === "task" && local > h * 0.25 && local < h * 0.75;
+    return attach ? { task: item.id } : { col: col.id, index: local < h / 2 ? i : i + 1 };
+  }
+
+  // The column's own space: the gaps between cards, and below the last. In a gap, the spot the mouse came
+  // from (the half of the card above or below) still holds; only coming in from elsewhere, or below the last
+  // card, means its end.
+  bodyOver(col) {
+    return this.over?.col === col.id && this.over.index != null ? this.over : { col: col.id, index: col.items.length };
+  }
+
+  maxY(id) { return Math.max(0, (this.contentH.get(id) ?? 0) - (this.bodyH.get(id) ?? 0)); }
+  // A column whose content shrank (a card left) mustn't stay scrolled past its end.
+  clampY(id, cx) {
+    const y = this.scrollY.get(id) ?? 0;
+    if (y > this.maxY(id)) { this.scrollY.set(id, this.maxY(id)); cx.notify(); }
+  }
+  // The pointer m (window px) inside the columns area, and the area's size, in written px.
+  inView(m) {
+    const vb = this.viewBox, z = zoom();
+    return vb && m ? { x: (m.x - vb.x) / z, y: (m.y - vb.y) / z, w: vb.width / z, h: vb.height / z } : null;
+  }
+  // The column at x (written px from the area's left), from the sideways scroll; null between columns.
+  colAt(x) {
+    const off = x - 10 + (this.scrollX ?? 0);
+    const c = Math.floor(off / (COL_W + 10));
+    return off - c * (COL_W + 10) <= COL_W ? (this.cols ?? [])[c] ?? null : null;
+  }
+  // Card i's top within its column's content, and its height; null while a card isn't measured yet.
+  cardPos(col, i) {
+    let y = 0;
+    if (this.rename?.kind === "new" && this.rename.id === col.id) {
+      const h = this.cardH.get(`draft-${col.id}`);
+      if (h == null) return null;
+      y = h + GAP;
+    }
+    for (let j = 0; j < col.items.length; j++) {
+      const h = this.cardH.get(col.items[j].id);
+      if (h == null) return null;
+      if (j === i) return { top: y, h };
+      y += h + GAP;
+    }
+    return null;
+  }
+
+  // Where a drag would land with the pointer at m, worked out from the layout (column positions, card heights,
+  // scroll offsets) rather than from mouse events: autoscroll moves the board under a still pointer, and no
+  // event says what is under it now. Undefined when it can't tell (a card not measured yet): keep the target.
+  overAt(m) {
+    const p0 = this.inView(m);
+    if (!p0) return undefined;
+    const col = this.colAt(p0.x);
+    if (!col) return null;
+    if (this.colMenu === col.id) return undefined; // a menu pushes the body down by a height we don't know
+    // Columns start 10px into the area, under a 32px header.
+    const top = 10 + 32;
+    if (p0.y < top || p0.y > top + (this.bodyH.get(col.id) ?? 0)) return null;
+    const y = p0.y - top + (this.scrollY.get(col.id) ?? 0);
+    for (let i = 0; i < col.items.length; i++) {
+      const p = this.cardPos(col, i);
+      if (!p) return undefined;
+      if (y < p.top) break; // the gap above this card
+      if (y <= p.top + p.h) return this.cardOver(col, col.items[i], i, y - p.top, p.h);
+    }
+    return this.bodyOver(col);
+  }
+
+  // One autoscroll step for the pointer where it is: the board sideways near the columns area's sides, the
+  // column under it near its top (its header counts) or bottom. `dry` only says whether there is one.
+  autoStep(dry) {
+    const m = this.mouse, p = this.inView(m);
+    if (!this.drag || !p || this.archiveView) return false;
+    const out = this.outside;
+    if (!out && (p.x < 0 || p.x > p.w || p.y < 0 || p.y > p.h)) return false;
+    // d: how far inside the edge (negative: past it, full speed). Outside the board: full speed the way the
+    // pointer left, measured from where it was last seen.
+    const speed = (d) => (d >= EDGE ? 0 : Math.round(2 + (AUTO_MAX - 2) * ((EDGE - Math.max(0, d)) / EDGE) ** 2));
+    const maxX = Math.max(0, (this.cols ?? []).length * (COL_W + 10) + 10 - p.w);
+    const x = this.scrollX ?? 0;
+    let dx = 0;
+    if (out) dx = out === "left" && x > 0 ? -AUTO_MAX : out === "right" && x < maxX ? AUTO_MAX : 0;
+    else {
+      if (x > 0) dx -= speed(p.x);
+      if (x < maxX) dx += speed(p.w - p.x);
+    }
+    const col = this.colAt(Math.max(0, Math.min(p.w - 1, p.x)));
+    let dy = 0;
+    const y = col ? this.scrollY.get(col.id) ?? 0 : 0;
+    if (col && this.colMenu !== col.id) {
+      const top = 10 + 32;
+      const bottom = top + (this.bodyH.get(col.id) ?? 0);
+      if (out) dy = out === "top" && y > 0 ? -AUTO_MAX : out === "bottom" && y < this.maxY(col.id) ? AUTO_MAX : 0;
+      else {
+        if (p.y >= top - 32 && y > 0) dy -= speed(p.y - top);
+        if (p.y <= bottom + 10 && y < this.maxY(col.id)) dy += speed(bottom - p.y);
+      }
+    }
+    if (dry || (!dx && !dy)) return !!(dx || dy);
+    if (dx) this.scrollX = Math.max(0, Math.min(maxX, x + dx));
+    if (dy) this.scrollY.set(col.id, Math.max(0, Math.min(this.maxY(col.id), y + dy)));
+    // Outside, the last target stays: nothing is under a pointer that isn't on the board.
+    if (!out) this.retarget();
+    return true;
+  }
+
+  // The pointer left the board mid-drag: the drag stays (ghost and target too) and the board keeps scrolling
+  // the way it left, by the root box edge nearest its last position. A press that hadn't become a drag ends.
+  leftBoard(cx) {
+    if (!this.drag) { this.press = this.over = null; return; }
+    const m = this.mouse, b = this.rootBox;
+    if (!m || !b) return;
+    const d = { left: m.x - b.x, right: b.x + b.width - m.x, top: m.y - b.y, bottom: b.y + b.height - m.y };
+    this.outside = Object.keys(d).reduce((a, k) => (d[k] < d[a] ? k : a), "left");
+    this.autoscroll(cx);
+  }
+
+  // The first move back on the board after leaving it mid-drag: with the left button still held the drag
+  // carries on; released outside (no mouse-up ever reached us), it ends with nothing dropped. False: ended.
+  backOnBoard(e) {
+    if (!this.outside) return true;
+    this.outside = null;
+    if (e.pressed_button === "left") return true;
+    this.endDrag();
+    return false;
+  }
+
+  // Ends a drag without a drop: the card stays where it was, and a release right after isn't a click.
+  endDrag() {
+    if (this.drag) this.dragEnd = Date.now();
+    this.press = this.drag = this.over = this.outside = null;
+  }
+
+  // The board moved under the pointer (autoscroll, or a wheel during a drag): what's under it now.
+  retarget() {
+    if (!this.drag || !this.mouse) return;
+    const over = this.overAt(this.mouse);
+    if (over !== undefined) this.over = over;
+  }
+
+  // Starts the autoscroll loop when the pointer is in an edge zone during a drag. One loop at a time; it
+  // keeps going while the pointer is held still and ends by itself once the drag ends (a drop, the pointer
+  // leaving the board), the pointer leaves the zones, or the board is hidden or closed.
+  autoscroll(cx) {
+    if (this.autoRun || !this.autoStep(true)) return;
+    this.autoRun = true;
+    cx.spawn(async (cx) => {
+      try {
+        for (;;) {
+          await cx.sleep(FRAME);
+          const shown = !!props()?.overlay || find(layout(), "corral-view")?.active === "board";
+          if (this.closed || !shown || !this.autoStep(false)) break;
+          cx.notify();
+        }
+      } finally { this.autoRun = false; }
+    });
+  }
+
+  close() { this.closed = true; }
+
+  // Forgets measurements and offsets of cards and columns no longer shown (only when there are more of them
+  // than shown, so most renders skip it).
+  prune(cols) {
+    const items = cols.reduce((n, c) => n + c.items.length, 0);
+    if (this.cardH.size <= items + cols.length + 20 && this.scrollY.size <= cols.length) return;
+    const keep = new Set(cols.flatMap((c) => [c.id, `draft-${c.id}`, ...c.items.map((x) => x.id)]));
+    for (const m of [this.cardH, this.scrollY, this.contentH, this.bodyH]) for (const k of [...m.keys()]) if (!keep.has(k)) m.delete(k);
+  }
+
+  // Each time the board shows, the card of the agent you were on is selected and scrolled into view: in the
+  // layout, the agent flip() noted; as a popup, the focused one at its first render (the popup isn't a pane,
+  // so focused() is still the pane under it, and the board hasn't taken the keyboard yet). Once per show, so
+  // clicks and keys after it win. An agent on no shown card (archived task, filtered out, not an agent at all)
+  // leaves the selection as it was; so does an open new-task draft.
+  selectFrom(cols) {
+    let ids = null;
+    if (props()?.overlay) {
+      // Read at the first render, applied once the board file is loaded (tasks aren't known before).
+      if (!this.fromSeen) { this.fromSeen = true; const f = focused(); this.fromIds = f ? [f.agent, f.shown, f.terminal].filter(Boolean) : []; }
+      if (!this.loaded || !this.fromIds) return;
+      ids = this.fromIds;
+      this.fromIds = null;
+    } else {
+      if (!this.loaded) return;
+      const from = /** @type {any} */ (shared("corral.from"));
+      if (!from || from.at === this.fromSeen || find(layout(), "corral-view")?.active !== "board") return;
+      this.fromSeen = from.at;
+      if (Date.now() - from.at > 5000) return; // an old flip, not this show
+      const f = focused();
+      if (from.space !== f?.space || from.tab !== f?.tab) return; // another window's flip
+      ids = from.ids ?? [];
+    }
+    // Never while you're mid-edit: an open launch form (its typed message) or a text box stays as it was.
+    if (!ids.length || this.open || this.typing || this.rename || this.notesEdit) return;
+    const want = new Set(ids);
+    for (const [c, col] of cols.entries()) {
+      const i = col.items.findIndex((x) => (x.kind === "inbox" ? want.has(x.agent.address) : x.task.agents.some((r) => want.has(r.address))));
+      if (i < 0) continue;
+      this.sel = { c, i };
+      this.follow = null;
+      this.pickAgent = null;
+      this.reveal = true;
+      this.revealCard = Date.now();
+      return;
+    }
   }
 
   // A task's agent rows as shown: live (and away) first, then ended; each with its state.
@@ -1392,17 +1633,17 @@ export default class Board extends View {
         cx.stop_propagation();
         this.focus.focus();
         here();
+        this.revealCard = 0;
         this.press = { kind: item.kind, id: item.id, x: e.position.x, y: e.position.y, dx: e.local_position?.x ?? 0, dy: e.local_position?.y ?? 0, title: item.kind === "task" ? item.task.title : agentName(item.agent) };
         this.sel = { c: col.index, i };
         this.pickAgent = null;
         cx.notify();
       })
-      .on_mouse_move((e, cx) => {
-        const h = e.bounds?.height ?? 40;
-        const local = e.position.y - (e.bounds?.y ?? 0);
-        const attach = (this.press?.kind === "inbox" || this.press?.kind === "agent") && item.kind === "task" && local > h * 0.25 && local < h * 0.75;
-        this.track(e, attach ? { task: item.id } : { col: col.id, index: local < h / 2 ? i : i + 1 }, cx);
+      .on_size_change((size, cx) => {
+        const h = size.height / zoom();
+        if (h !== this.cardH.get(item.id)) { this.cardH.set(item.id, h); if (this.revealCard) cx.notify(); } // a pending reveal waits for it
       })
+      .on_mouse_move((e, cx) => this.track(e, this.cardOver(col, item, i, e.position.y - (e.bounds?.y ?? 0), e.bounds?.height ?? 40), cx))
       .on_click((_e, cx) => {
         if (this.wasDrag()) return;
         if (item.kind === "inbox") this.goTo(item.agent);
@@ -1585,7 +1826,7 @@ export default class Board extends View {
     });
     if (!col.items.length && (showLine(0) || showLine(Infinity))) cards.push(div().relative().h(2).w_full().child(line(null)));
     if (this.rename?.kind === "new" && this.rename.id === col.id) {
-      cards.unshift(v_flex().id(`draft-${col.id}`).p(10).rounded(8).border(1).border_color(t.accent).bg(t.surface)
+      cards.unshift(v_flex().id(`draft-${col.id}`).on_size_change((size) => { this.cardH.set(`draft-${col.id}`, size.height / zoom()); }).p(10).rounded(8).border(1).border_color(t.accent).bg(t.surface)
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .child(this.field(t, this.rename.state))
         .child(div().pt(4).text_size(11).text_color(t.dim).child("Enter to add · Esc to cancel")));
@@ -1618,16 +1859,31 @@ export default class Board extends View {
     return v_flex().id(`col-${col.id}`).w(COL_W).flex_none().min_h(0).on_mouse_down("left", pickCol)
       .child(header)
       .when(!!menu, (el) => el.child(menu))
-      .child(v_flex().id(`cb-${col.id}`).flex_1().min_h(0).overflow_y_scroll().gap(6)
-        // The column's own space: the gaps between cards, and below the last. In a gap, the spot the mouse
-        // came from (the half of the card above or below) still holds; only coming in from elsewhere, or
-        // below the last card, means its end.
-        .on_mouse_move((e, cx) => this.track(e, this.over?.col === col.id && this.over.index != null ? this.over : { col: col.id, index: col.items.length }, cx))
-        .children(cards)
-        .when(col.items.length === 0 && inbox, (el) => el.child(div().px(4).text_size(11.5).text_color(t.dim).child(filtering ? "No agent matches the filter." : "Agents you start in Herdr wait here until you give them a task.")))
-        // An empty column shows no selected card, so the selection is this outline instead.
-        .when(col.items.length === 0 && !inbox && selCol && !draft, (el) => el.child(div().id(`empty-${col.id}`).h(40).rounded(8).border(1).border_dashed().border_color(t.accent)
-          .flex().items_center().justify_center().text_size(11.5).text_color(t.dim).child(filtering ? "No match · esc clears the filter" : "Empty · n to add a task"))));
+      // Scrolled by our own offset (scrollY), not overflow_y_scroll: a ScrollHandle can't set an offset, and
+      // autoscroll while dragging moves a column a few px a frame.
+      .child(div().id(`cb-${col.id}`).flex_1().min_h(0).relative().overflow_hidden()
+        .on_size_change((size, cx) => { this.bodyH.set(col.id, size.height / zoom()); this.clampY(col.id, cx); })
+        .on_scroll_wheel((e, cx) => {
+          if (e.modifiers?.shift && !e.delta.x) return; // shift + wheel is sideways: the board's
+          const y = this.scrollY.get(col.id) ?? 0;
+          const next = Math.max(0, Math.min(this.maxY(col.id), y - e.delta.y / zoom()));
+          if (next === y) return;
+          this.revealCard = 0; // your scroll wins over a pending reveal
+          this.scrollY.set(col.id, next);
+          this.retarget();
+          // A mostly vertical swipe stays in the column; a mostly sideways one also moves the board.
+          if (Math.abs(e.delta.y) >= Math.abs(e.delta.x)) cx.stop_propagation();
+          cx.notify();
+        })
+        // Gaps between cards and below the last (a card's own move sets the target first).
+        .on_mouse_move((e, cx) => { if (!this.moveTracked && this.backOnBoard(e)) this.track(e, this.bodyOver(col), cx); })
+        .child(v_flex().id(`cc-${col.id}`).absolute().left(0).right(0).top(-Math.min(this.scrollY.get(col.id) ?? 0, this.maxY(col.id))).gap(GAP)
+          .on_size_change((size, cx) => { this.contentH.set(col.id, size.height / zoom()); this.clampY(col.id, cx); })
+          .children(cards)
+          .when(col.items.length === 0 && inbox, (el) => el.child(div().px(4).text_size(11.5).text_color(t.dim).child(filtering ? "No agent matches the filter." : "Agents you start in Herdr wait here until you give them a task.")))
+          // An empty column shows no selected card, so the selection is this outline instead.
+          .when(col.items.length === 0 && !inbox && selCol && !draft, (el) => el.child(div().id(`empty-${col.id}`).h(40).rounded(8).border(1).border_dashed().border_color(t.accent)
+            .flex().items_center().justify_center().text_size(11.5).text_color(t.dim).child(filtering ? "No match · esc clears the filter" : "Empty · n to add a task")))));
   }
 
   // The Archive view (A): archived and deleted tasks, newest first; restore puts one back in its column.
@@ -1755,6 +2011,8 @@ export default class Board extends View {
     this.ags = new Map(src.agents().map((a) => [a.address, a]));
     const cols = this.shown(this.terms, this.ags).map((c, index) => ({ ...c, index }));
     this.cols = cols;
+    this.prune(cols);
+    this.selectFrom(cols);
     // A task moved by key stays selected once it shows up in its new column.
     if (this.follow) {
       const i = cols[this.follow.c]?.items.findIndex((x) => x.kind === "task" && x.task.id === this.follow.id) ?? -1;
@@ -1777,7 +2035,25 @@ export default class Board extends View {
       if (left - 10 < x) x = left - 10;
       else if (left + COL_W + 10 > x + this.viewW) x = left + COL_W + 10 - this.viewW;
       this.scrollX = Math.max(0, Math.min(max, x));
+      // And the selected card within its column (a new task's draft: the column's top). Not while following a
+      // moved task that hasn't shown up yet.
+      const col = cols[c];
       if (!this.follow) this.reveal = false;
+    }
+    // The selected card within its column (a new task's draft: the column's top). Kept up for 400ms after the
+    // key, not one pass: a key that grows the card (a, i, enter) changes its height only at the next layout,
+    // and the card's size change renders again while this waits. A click drops it.
+    if (this.revealCard && Date.now() - this.revealCard > 400) this.revealCard = 0;
+    if (this.revealCard && !this.follow && cols[this.sel.c]) {
+      const col = cols[this.sel.c];
+      const vh = this.bodyH.get(col.id);
+      const p = this.rename?.kind === "new" && this.rename.id === col.id ? { top: 0, h: 0 } : this.cardPos(col, this.sel.i);
+      if (p && vh) {
+        let y = this.scrollY.get(col.id) ?? 0;
+        if (p.top < y) y = p.top;
+        else if (p.top + p.h > y + vh) y = p.top + p.h - vh;
+        this.scrollY.set(col.id, Math.max(0, Math.min(this.maxY(col.id), y)));
+      }
     }
     // The launch form belongs to the selected card: it closes when the selection leaves it or the task goes.
     if (this.open && !this.follow && (!this.task(this.open) || cols[this.sel.c]?.items[this.sel.i]?.id !== this.open)) { this.open = null; this.launch = null; }
@@ -1806,7 +2082,7 @@ export default class Board extends View {
       this.wakeFocus?.();
     }
     const ghost = this.drag && this.press && this.mouse && this.origin
-      ? div().absolute().left(this.mouse.x - this.origin.x - this.press.dx).top(this.mouse.y - this.origin.y - this.press.dy).w(COL_W - 8)
+      ? div().absolute().left((this.mouse.x - this.origin.x - this.press.dx) / zoom()).top((this.mouse.y - this.origin.y - this.press.dy) / zoom()).w(COL_W - 8)
         .p(10).rounded(8).border(1).border_color(t.accent).bg(t.surface).opacity(0.9).text_size(13).text_color(t.foreground).child(this.press.title)
       : null;
     const s = this.store;
@@ -1817,18 +2093,23 @@ export default class Board extends View {
       .on_action("corral_commit", (_e, cx) => this.commit(cx))
       .on_action("corral_newline", (_e, cx) => { (this.notesEdit?.state ?? (this.open && this.launch?.msg))?.replace?.("\n"); cx.notify(); })
       .on_key_down((e, cx) => this.key(e, cx))
-      .on_mouse_down("left", (_e, cx) => { this.focus.focus(); this.colMenu = null; this.cardMenu = null; cx.notify(); })
+      .on_mouse_down("left", (_e, cx) => { this.focus.focus(); this.colMenu = null; this.cardMenu = null; this.revealCard = 0; cx.notify(); })
       .on_mouse_move((e, cx) => {
         this.origin = { x: e.bounds.x, y: e.bounds.y };
+        this.rootBox = e.bounds;
+        if (!this.backOnBoard(e)) { this.moveTracked = false; cx.notify(); return; }
         this.mouse = e.position;
-        if (this.drag) { this.over = null; cx.notify(); }
+        // Over a card or a column's space the target is set already; anywhere else there is none.
+        if (this.moveTracked) this.moveTracked = false;
+        else if (this.drag) { this.over = null; cx.notify(); }
       })
       .on_mouse_up("left", (_e, cx) => {
         if (this.drag) { this.drop(cx); this.dragEnd = Date.now(); }
-        this.press = null; this.drag = null; this.over = null;
+        this.press = null; this.drag = null; this.over = null; this.outside = null;
         cx.notify();
       })
-      .on_hover((h, cx) => { if (!h && this.press) { this.press = this.drag = this.over = null; cx.notify(); } })
+      // Leaving the board doesn't end a drag (see leftBoard); coming back does, if the button was let go.
+      .on_hover((h, cx) => { if (!h && this.press) { this.leftBoard(cx); cx.notify(); } })
       .child(h_flex().id("hdr").h(40).px(14).gap(10).flex_none().items_center().bg(t.chrome).border_b(1).border_color(t.border)
         .child(div().text_size(13).font_semibold().child("Corral"))
         .child(div().text_size(10.5).text_color(t.dim).child(BUILD))
@@ -1856,13 +2137,21 @@ export default class Board extends View {
       // so a vertical swipe that reaches a column's end never turns into a sideways scroll.
       .when(!!this.archiveView, (el) => el.child(this.archivePanel(t)))
       .when(!this.archiveView, (el) => el.child(div().id("cols-view").flex_1().min_h(0).w_full().relative().overflow_hidden()
-        .on_size_change((size, cx) => { this.viewW = size.width; cx.notify(); })
+        .on_size_change((size, cx) => { this.viewW = size.width / zoom(); cx.notify(); })
+        // Every move over the columns reaches here (nothing below stops it): note the area's box, and
+        // autoscroll if a drag is near an edge.
+        .on_mouse_move((e, cx) => {
+          this.viewBox = e.bounds;
+          if (!this.backOnBoard(e)) { cx.notify(); return; }
+          this.mouse = e.position;
+          if (this.drag) this.autoscroll(cx);
+        })
         .on_scroll_wheel((e, cx) => {
           const dx = e.modifiers?.shift && !e.delta.x ? e.delta.y : e.delta.x;
           if (!dx) return;
           const max = Math.max(0, cols.length * (COL_W + 10) + 10 - (this.viewW ?? 0));
-          const next = Math.max(0, Math.min(max, (this.scrollX ?? 0) - dx));
-          if (next !== this.scrollX) { this.scrollX = next; cx.notify(); }
+          const next = Math.max(0, Math.min(max, (this.scrollX ?? 0) - dx / zoom()));
+          if (next !== this.scrollX) { this.scrollX = next; this.retarget(); cx.notify(); }
         })
         .child(h_flex().id("cols").absolute().top(0).bottom(0).left(-(this.scrollX ?? 0)).p(10).gap(10).items_stretch()
           .children(cols.map((c) => this.column(t, c, now))))))

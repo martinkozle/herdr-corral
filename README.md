@@ -6,7 +6,7 @@ small mods. Each mod works on its own.
 
 ![Corral Board with a demo board](preview.png)
 
-- **Corral Board** (`mods/corral-board`): your own columns and tasks; each
+- **Corral Board** (`corral-board/`): your own columns and tasks; each
   task holds its agents with their Herdr status, a Claude prompt-cache
   countdown and the PR and Jira links they printed; an Inbox of agents not on a task
   yet; drag and drop; launch an agent from a task (optionally in a new git
@@ -15,22 +15,24 @@ small mods. Each mod works on its own.
 - **Corral layout** (`layouts/corral.json`): Herdr's main window with the
   board one key (`cmd-shift-k`) or one click away.
 
-Status: `0.1.17`, in daily use. Built on herdr-app 0.1.12. Not yet tried: a
+Status: `0.1.18`, in daily use. Built on herdr-app 0.1.18. Not yet tried: a
 Claude agent on another machine (its cache countdown and resume; Codex there
 works).
 
 ## Use the whole setup
 
 Ask your agent in Herdr: "add the layout from github.com/martinkozle/herdr-corral".
-It copies `layouts/corral.json` and `mods/corral-board`, merges `keys.json`
+It copies `layouts/corral.json` and `corral-board/mods/corral-board` (into
+Herdr's `mods/`), merges `keys.json`
 into yours, and switches to the `corral` layout. `ctrl-shift-l` switches
 back.
 
 ## Take a piece
 
-Each folder under `mods/` stands alone with its own `RECIPE.md`:
+Each mod has its own top-level folder with a `RECIPE.md`, a preview and the
+mod under `mods/`:
 
-- `corral-board`: in any layout, `cmd-shift-k` (`mod.open:corral-board`)
+- `corral-board/`: in any layout, `cmd-shift-k` (`mod.open:corral-board`)
   opens it as a window.
 
 If the files don't work on your Herdr version, have your agent rebuild from the
@@ -56,7 +58,7 @@ ask your agent to); the board reloads by itself.
 ## Developing
 
 Herdr's hot reload doesn't follow a symlinked mod folder, so edit here and run
-`scripts/dev-sync.sh`: it copies `mods/*` into `~/.config/herdr-app/mods/` and
+`scripts/dev-sync.sh`: it copies each `*/mods/*` into `~/.config/herdr-app/mods/` and
 runs `herdr-app check`. Bump `BUILD` in `main.js` on every change; the board's
 header shows which build is running. Render errors only show in the window, so
 look at it (`herdr-app shot`).
@@ -69,3 +71,7 @@ look at it (`herdr-app shot`).
   names. Experimental, may never ship.
 - Resume for OpenCode; a cache countdown for Codex and OpenCode, if they ever
   state their cache lifetime.
+
+## License
+
+MIT (`LICENSE`).

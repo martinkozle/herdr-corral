@@ -25,7 +25,7 @@ Herdr (main), unchanged, plus:
   need you or are done and unseen, then the Inbox count in `dim`.
 - The work area (left of the Files / Changes panel) is a stack of two views:
   the active tab, as in main, and the Corral Board
-  (`mods/corral-board/RECIPE.md`).
+  (`corral-board/RECIPE.md`).
 
 ## How it behaves
 
@@ -49,7 +49,8 @@ Herdr (main), unchanged, plus:
   (reaches the Board button's copy of the mod: Herdr sends `<mod>.<command>`
   only to copies on screen, and the board copy is hidden while terminals show) and `"global": { "cmd-shift-k":
   "mod.open:corral-board" }` (the board as a window in other layouts).
-- Mods: `corral-board`, plus Herdr's own `workspace-chrome`, `spaces`,
+- Mods: `corral-board` (in this repo at `corral-board/mods/corral-board`; it
+  installs as `mods/corral-board`), plus Herdr's own `workspace-chrome`, `spaces`,
   `agents`, `tabs`, `pane`, `files`, `changes`, `workspace-status`.
 
 ## Watch out

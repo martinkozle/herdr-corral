@@ -1,7 +1,8 @@
 # Working on herdr-corral
 
 A Herdr app layout (`layouts/corral.json`) plus the Corral Board mod
-(`mods/corral-board`). Read `mods/corral-board/RECIPE.md` before changing the
+(`corral-board/`, code in `corral-board/mods/corral-board`). Read
+`corral-board/RECIPE.md` before changing the
 board: it is the spec, and its Watch out section lists every trap found so far.
 A local `STATE.md` (git-ignored, never commit it) may hold the maintainer's
 current status and notes; read it too if it exists.
@@ -25,7 +26,7 @@ current status and notes; read it too if it exists.
 ## Versions
 
 - One version, `0.1.N`, shown in the board's header (`BUILD` in
-  `mods/corral-board/main.js`) and stated in `README.md` (Status) and the
+  `corral-board/mods/corral-board/main.js`) and stated in `README.md` (Status) and the
   recipe (build).
 - Bump `BUILD` on every change you sync, so the header shows which build is
   running: between releases as `0.1.N-dev.M`.
@@ -38,6 +39,12 @@ current status and notes; read it too if it exists.
 - `main` is what people install: herdr.dev lists the repo by its topics
   (`herdr-mod`, `herdr-layout`) and the layout recipe's first paragraph, and
   copies whatever is on `main`. There are no tags or GitHub Releases.
+- herdr.dev's gallery shows one card per package: the repo root or a folder
+  with its own `RECIPE.md`. A package with `layouts/` is a layout card; a mod
+  inside a layout package gets no card of its own. So the root is the layout
+  and every mod lives in its own top-level folder (`<name>/RECIPE.md`,
+  `<name>/preview.png`, `<name>/mods/<name>/`). The layout recipe points at
+  those folders; there is one copy of each mod.
 - A fix for a GitHub issue goes through a PR with `Fixes #N`, credited to the
   reporter. Merge it by fast-forwarding `main` locally and pushing (GitHub
   marks the PR merged and closes the issue), so the signed commit is what

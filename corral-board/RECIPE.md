@@ -8,14 +8,14 @@ anywhere in Herdr wait in an Inbox until you give them a task.
 
 ![Corral Board](preview.png)
 
-Built and used on herdr-app 0.1.12 / hc 0.1.17 (build `0.1.17`).
+Built and used on herdr-app 0.1.18 / hc 0.1.23 (build `0.1.18`).
 
 ## What you see
 
 One full-size view on `canvas`, top to bottom:
 
 - **Header** (40px, `chrome`, bottom `border`): "Corral" (13px semibold), the
-  build (`0.1.17`, 10.5px `dim`), a ⌨ mark (`accent` while the board has the
+  build (`0.1.18`, 10.5px `dim`), a ⌨ mark (`accent` while the board has the
   keyboard, faint `dim` when a click is needed first), the filter field
   (180px, "Filter tasks ( / )": its key is in the placeholder), then on the right "+ Task", "?" (lit
   while the key help shows), and "← Terminals" (corral layout) or "Close"
@@ -26,10 +26,16 @@ One full-size view on `canvas`, top to bottom:
   task's name (else the agent's), status, cache badge. A click goes to the
   agent.
 - **Columns**, 280px wide, 10px apart, starting 10px in. Each scrolls
-  vertically on its own; the row of columns scrolls sideways. After a key,
-  the selected column (or the one a moved task lands in) scrolls fully into
-  view, with 10px to spare; a click doesn't scroll (the board would jump
-  under the mouse as a drag starts).
+  vertically on its own; the row of columns scrolls sideways. Both scrolls
+  are the board's own offsets, not native scroll areas (see Watch out). After
+  a key, the selected column (or the one a moved task lands in) scrolls fully
+  into view, with 10px to spare, and the selected card scrolls into view
+  within its column (a card taller than the column: its top; a new task's
+  draft: the column's top); a key typed into a text box doesn't scroll the
+  card. The card reveal holds for 400ms, so a key that grows the card (`a`,
+  `i`, `enter`) shows it at its new height; a click or a wheel scroll in
+  that time ends it. A click doesn't scroll (the board would jump under the
+  mouse as a drag starts).
   - **Column header** (32px): name (12px medium `muted`, `foreground` on the
     selected column; a long one is cut), task count (11px `dim`), then "⋯"
     (column menu) and "+" (new task). The Done column also has "Clear" while
@@ -92,6 +98,26 @@ One full-size view on `canvas`, top to bottom:
   - An agent row → a column's empty space: a new task with it.
   - An agent row → the Inbox: it leaves its task.
   - A release never also counts as a click.
+  - **Autoscroll:** while dragging, the pointer within 48px of the columns
+    area's left or right side scrolls the board sideways; within 48px of the
+    top or bottom of the column under it (its header counts as past the top),
+    that column scrolls. The nearer the edge, the faster: 2 to 18px every
+    16ms, full speed at or past the edge. It keeps going while the pointer is
+    held still and stops at the scroll's end, when the pointer leaves the
+    zone, on the drop, or when the board hides or closes. The drop line and a
+    lit card follow what is under the pointer as the board moves; the ghost
+    stays under the pointer.
+  - **Leaving the board** mid-drag (into the Files/Changes panel, out of the
+    window) doesn't end the drag: the ghost stays where the pointer left,
+    the drop line stays on its last spot, and the board keeps scrolling the
+    way the pointer left (the side of the board nearest its last position:
+    left or right sideways, top or bottom the column it was over) at full
+    speed, until that scroll's end. Back on the board with the left button
+    still held, the drag carries on from there. Released outside (the board
+    never hears that release), the first move back ends the drag: nothing
+    drops, the card stays where it was. A press that hadn't become a drag
+    yet ends on leaving, as before.
+  - **Esc** ends a drag, nothing dropped.
 - **Click** a card: select it. **Double-click** a title: rename. **Click** the
   notes: edit them in place, with Cancel and "Save ↵" and a "⇧↵ new line"
   hint; Enter saves, Shift+Enter is a new line, clicking away saves, Esc
@@ -250,10 +276,26 @@ One full-size view on `canvas`, top to bottom:
   takes the keyboard when it shows, the terminal pane gets it back when it
   hides. Elsewhere: `cmd-shift-k` opens the board as a window (90%×85%) and
   closes it again.
+- **The agent you were on.** Each time the board shows (flipped to, or
+  opened as a window), if the pane focused before ran an agent the board
+  shows, its card is selected (its task, or its Inbox entry) and scrolled
+  into view, as after a key. Just the card: no row is marked. An agent on an
+  archived task, hidden by a filter or not on the board, or a pane that runs
+  no agent leave the selection as it was; so does any edit in progress (an
+  open launch form, a text box being typed in, a rename or notes box, a
+  new-task draft), so a typed first message is never lost. Once per show:
+  clicks and keys after it win. The pane is named by `focused()`'s `agent`,
+  `shown` and `terminal` (any that is set; matched against the board's
+  addresses). In the layout, `flip` reads them before the flip and passes
+  them as shared `"corral.from"` (`{ at, ids, space, tab }`, used within 5s,
+  once per `at`, and only by a board whose `focused()` space and tab match:
+  the API has no window id, and `shared` is app-wide and persisted); the
+  window reads them at its first render (the window isn't a pane, so that is
+  still the pane under it) and applies them once the board file has loaded.
 - **Live.** The board redraws on Herdr's data changes, reloads when
   `board.json` changes on disk, re-reads a Claude transcript when it changes,
   and checks everything every 30s (the countdown, session ids, rejoining
-  agents). Nothing animates on a timer. With several copies open (a popup
+  agents). Nothing animates on a timer; the only short loop is autoscroll's, and only during a drag. With several copies open (a popup
   over the layout's board, boards in two windows), one keeps the records
   (rejoining agents, session ids, links), claimed through
   `shared("corral.keeper")` and taken over after 75s of silence, so two
@@ -261,7 +303,8 @@ One full-size view on `canvas`, top to bottom:
 
 ## Built from
 
-- **Folder** `mods/corral-board/`: `main.js` (the view), `store.js` (load,
+- **Folder** `mods/corral-board/` once installed (in this repo:
+  `corral-board/mods/corral-board/`): `main.js` (the view), `store.js` (load,
   migrate, save, backups), `cache.js` (Claude cache), `codex.js` (Codex sessions), `gh.js` (PR states), `mod.json` `{ "place":
   "none", "title": "Corral Board", "focusable": true, "overlay": { "kind":
   "window", "width": 0.9, "height": 0.85 } }`, `jsconfig.json` (`checkJs`).
@@ -366,7 +409,7 @@ task?, title, app, space, status, cache?: { min, ttl } }] }`. Agents with a
 `task` sit in it as live rows, the others in the Inbox; cache badges count
 down from `min`. Program icons are borrowed from a running agent of the
 same app. Nothing is saved, labelled or polled, and the real `board.json`
-isn't read. `scripts/demo-board.json` is the one used for the preview: copy
+isn't read. `scripts/demo-board.json` (at the repo root) is the one used for the preview: copy
 it to `corral/demo.json`, reload the mod, screenshot, delete the file,
 reload again.
 
@@ -443,6 +486,46 @@ reload again.
   key handler can stop it, and `tab_stop(false)` is not wired on `Input`
   (check warns). So the board doesn't use Tab; `i` and `esc` move in and out
   of the message box.
+- **A native scroll area can't be set to an offset.** A `ScrollHandle`
+  (installed `gpui-kit.d.ts`) reveals a child (`scroll_to_item`) and reads
+  `offset()` and `content_size()`, but can't scroll to a given offset, and
+  autoscroll moves a column a few px a frame. Each column body is `overflow_hidden` with its
+  content placed `absolute` at `top(-scrollY)`; `on_size_change` on the body,
+  the content and every card gives the heights, the wheel moves the offset
+  (shift + wheel is left to the board; a mostly vertical swipe that moved the
+  column stops there, as the native area did), and a column whose content
+  shrank is clamped back.
+- **Event positions and measured sizes are window px.** Mouse positions,
+  `bounds`, `on_size_change` sizes (and wheel deltas, taken the same way)
+  are scaled by the zoom; what the board writes (`COL_W`, its offsets) is
+  not. At zoom 0.9 the mix put the pointer in the column to its left, left
+  columns short of their end, let the board scroll past its last column, and
+  had the ghost lag the pointer. Divide by `settings().zoom`, read live,
+  before mixing (`zoom()`, `inView()`).
+- **Content moving under a still pointer sends no mouse event.** During
+  autoscroll nothing reports what is now under the pointer, so `over` was
+  left on a card scrolled away. Each step works it out from the layout
+  instead (`overAt`: column from the area's box and `scrollX`, card from the
+  measured heights and `scrollY`, the same halves and middle band the cards'
+  own handlers use); a card not measured yet keeps the old target. A wheel
+  scroll during a drag does the same.
+- **Leaving the board used to end a drag** (the root's `on_hover(false)`
+  cleared it), so a card pulled past the right edge snapped back. No handler
+  hears a release outside the board (there is no `on_mouse_up_out`), so the
+  drag is kept (`outside` holds the edge it left by) and the first move back
+  decides: `pressed_button === "left"` on that move carries on, anything
+  else ends it (`endDrag`). Every move handler that can see the pointer
+  first (card, column body, columns area, board) checks it. A board hidden
+  mid-drag stops its autoscroll; the drag ends at the first move after it
+  shows again, the button no longer held.
+- **Mouse moves are no longer stopped at the card.** `track` used to stop
+  propagation, so the columns area never saw moves over cards and couldn't
+  note its box or start autoscroll. Now every move reaches the area and the
+  board; `track` sets `moveTracked`, so the column body (a card set the target
+  first) and the board (which clears the target off the columns) leave it.
+- **A reload can show "This view could not be re-rendered … interrupted"**
+  for one frame after `dev-sync`; a second `herdr-app shot` showed the new
+  build. Look twice before hunting a bug.
 - **Columns stretch** (`items_stretch` on the row) rather than `h_full()`,
   which sized them to the row's full height plus its padding and left a
   little scroll at every column's end.

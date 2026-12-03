@@ -4,7 +4,7 @@
 set -e
 root=$(cd "$(dirname "$0")/.." && pwd)
 dest="${HERDR_APP_HOME:-$HOME/.config/herdr-app}/mods"
-for m in "$root"/mods/*/; do
+for m in "$root"/*/mods/*/; do
   name=$(basename "$m")
   [ -L "$dest/$name" ] && rm "$dest/$name"
   rsync -a --delete --exclude RECIPE.md --exclude preview.png --exclude gpui-kit.d.ts "$m" "$dest/$name/"
