@@ -19,6 +19,9 @@ current status and notes; read it too if it exists.
 - The board runs two ways; check a change that touches focus or keys in both:
   in the `corral` layout (flipped with `cmd-shift-k`) and as a popup
   (`herdr-app do mod.open --name corral-board`).
+- After a Herdr update: `scripts/rebuild-layout.py` rebuilds
+  `layouts/corral.json` from Herdr's new `main` (see the layout recipe's
+  Watch out), then sync and look.
 - Demo data instead of the real board: `<appHome>/corral/demo.json` (see
   the recipe's Demo mode; `scripts/demo-board.json` is the one behind
   `preview.png`).

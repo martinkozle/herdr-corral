@@ -15,7 +15,7 @@ small mods. Each mod works on its own.
 - **Corral layout** (`layouts/corral.json`): Herdr's main window with the
   board one key (`cmd-shift-k`) or one click away.
 
-Status: `0.1.18`, in daily use. Built on herdr-app 0.1.18. Not yet tried: a
+Status: `0.1.19`, in daily use. Built on herdr-app 0.1.20. Not yet tried: a
 Claude agent on another machine (its cache countdown and resume; Codex there
 works).
 
@@ -59,7 +59,8 @@ ask your agent to); the board reloads by itself.
 
 Herdr's hot reload doesn't follow a symlinked mod folder, so edit here and run
 `scripts/dev-sync.sh`: it copies each `*/mods/*` into `~/.config/herdr-app/mods/` and
-runs `herdr-app check`. Bump `BUILD` in `main.js` on every change; the board's
+runs `herdr-app check`, and copies `layouts/*.json` into `~/.config/herdr-app/layouts/`
+(no check for layouts: `herdr-app status` lists their errors). Bump `BUILD` in `main.js` on every change; the board's
 header shows which build is running. Render errors only show in the window, so
 look at it (`herdr-app shot`).
 
