@@ -8,14 +8,14 @@ anywhere in Herdr wait in an Inbox until you give them a task.
 
 ![Corral Board](preview.png)
 
-Built and used on herdr-app 0.1.20 / hc 0.1.23 (build `0.1.19`).
+Built and used on herdr-app 0.1.20 / hc 0.1.23 (build `0.1.20`).
 
 ## What you see
 
 One full-size view on `canvas`, top to bottom:
 
 - **Header** (40px, `chrome`, bottom `border`): "Corral" (13px semibold), the
-  build (`0.1.19`, 10.5px `dim`), a ⌨ mark (`accent` while the board has the
+  build (`0.1.20`, 10.5px `dim`), a ⌨ mark (`accent` while the board has the
   keyboard, faint `dim` when a click is needed first), the filter field
   (180px, "Filter tasks ( / )": its key is in the placeholder), then on the right "+ Task", "?" (lit
   while the key help shows), and "← Terminals" (corral layout) or "Close"
@@ -49,8 +49,13 @@ One full-size view on `canvas`, top to bottom:
   `accent` border when selected):
   - Title (13px medium, wraps), then on the right: pencil (rename), "+"
     (launch an agent), "⋯" (Archive, Delete).
+  - **The card's own links**, only when it has some: chips that wrap in a row
+    under the title, each with a "×" (visible while the pointer is on the card).
   - Notes: a faint box under the title (`background` at 50%), "Add notes…"
     when empty, the text in `muted` otherwise. Always shown.
+  - **Who changed it:** when an agent last changed the task with the `corral`
+    command, a line under the notes (10.5px `dim`): "Claude Code (t4) moved it
+    from To do · 5m". It goes after 24h, or when you move the card.
   - Agent rows, live ones first, then ended ones. Each row is its own block
     (6px radius, `foreground` at 4% for live rows, untinted for ended), 4px
     apart:
@@ -78,14 +83,17 @@ One full-size view on `canvas`, top to bottom:
   buttons without letters. Hidden ones keep their space.
 - **Bottom bar** (36px, `chrome`), only when needed: a confirmation ("Delete
   …?" Yes (y) / No (n), "Don't ask again" on Move to Done), the "Move to:"
-  list (columns 1–9), or a note ("Move its tasks first."). A click anywhere
-  else answers a question no. **Key help** (`?`): a panel in its place, the
+  list (columns 1–9), the card's links by number (`p`), or a note ("Move its tasks first."). A click anywhere
+  else answers a question no. A change that couldn't be saved is said in a bar
+  of its own above it (`blocked` on 13% `blocked`): "Couldn't save that change:
+  the board was busy. Try again." OK or the next key closes it. **Key help** (`?`): a panel in its place, the
   keys in four groups (Move, Tasks, Agents, Board); any key closes it.
 
 ## How it behaves
 
-- **Tasks and agents are separate.** A task's column changes only when you
-  move it. Agent status is Herdr's; nothing an agent does moves its task.
+- **Tasks and agents are separate.** Agent status is Herdr's, and no status
+  ever moves a task. A task's column changes when you move it, or when an
+  agent runs `corral move`; the card then says who did, and undo takes it back.
 - **Inbox:** every Herdr agent in no task. Not stored: an entry disappears
   when its agent ends. Sub-agents never appear. Clicking an entry goes to the
   agent; renaming it (`e`) or dragging it to a column makes it a task.
@@ -127,7 +135,14 @@ One full-size view on `canvas`, top to bottom:
 - **Launch** ("+" or `a`): the card opens a form with a space and an agent
   dropdown (the task's last space; your first installed agent; or "Custom
   command…", a command field remembered for next time), and a first-message
-  box (focused; "Use notes" copies the notes in). Enter or "Launch ↵" starts
+  box (focused; "Use notes" copies the notes in). When the `corral` command is
+  installed and the space is on this computer, the box starts with "Read your card
+  first: `corral show <task id>` (manual: `corral --skill`). If no task follows,
+  only tell me where it stands." and a new line, the cursor after it: type the
+  task there, or press Enter to send it alone. It is plain text: changed or
+  cleared, it stays as you left it, and an empty box sends no message. Every
+  opening of the form starts over. By id, not `me`: the terminal is labelled only
+  after it starts. Enter or "Launch ↵" starts
   a tab named after the task ("<title> 2", "3"… for later agents) in that
   space, sends the message if there is one, adds the agent to the task, and
   goes to it.
@@ -147,6 +162,14 @@ One full-size view on `canvas`, top to bottom:
 - **Resume:** `claude --resume <session>` (Codex: `codex resume <session>`)
   in a new tab in the agent's old folder, on the machine it ran on (its old space, else a space on that
   machine; none open: a note says so); the row then follows the new agent.
+  Refused, with a note, while the conversation runs in any terminal the board
+  knows (whatever its label) or is being started, here, in another window or by
+  `corral resume`. Until the new agent reports, its row says "starting…" (a
+  minute at most) and can't be resumed.
+- **When Herdr doesn't say whether a tab was made** (it answered too late, say),
+  the agent may be running. The board says so instead of "try again": the launch
+  form then launches again only after a `y` (Enter doesn't count), and the row
+  can't be resumed for a minute and a half.
 - **"×" on an agent row** (or `d`/`x` while it's picked): the agent leaves the
   task and goes back to the Inbox. Its terminal keeps running.
 - **Column menu (⋯, or `c`):** Rename `r`, Move left `h`, Move right `l`,
@@ -192,18 +215,37 @@ One full-size view on `canvas`, top to bottom:
 - **A cache badge nearly out** (under a fifth of its time left: about 12
   minutes of a 1h cache, 1 of a 5m one) breathes the same way, a little faster.
 - **Undo** ("↶ Undo" in the header, or `u`): puts back the board as it was
-  before this window's last change, up to 50 steps (in memory: since the
-  window opened). The board's own saves (agents rejoining, sessions and PR
-  links recorded) aren't steps: they are replayed onto the undo history so
-  undo keeps them. If the file changed elsewhere since, undo stops and says
-  so (backups remain). Terminal labels follow the undo. **Redo** ("↷ Redo",
-  `U` or `ctrl-r`) puts an undone step back, under the same rule; a new
-  change drops what's left to redo. After either, the board has the keyboard
-  and a task the step moved (or brought back) is selected.
+  before its last change, up to 50 steps (in memory: since the window opened).
+  A change made outside the window (an agent's `corral` command, another
+  window, an edit of the file) is a step like your own, so undo walks back
+  through yours and theirs in order. When it takes back an agent's change, the
+  bar says so: "Undid t4's change to Fix login". The board's own saves (agents
+  rejoining, sessions and PR links recorded), here or in another copy, aren't
+  steps: they are replayed onto the undo history so undo keeps them. From
+  outside, those are recognized by what they do: rows added, rows changed, or a
+  row's address swapped with its session kept. A row that left its task, for
+  another or for the Inbox, is a person's change and so a step. Several
+  outside changes seen in one reload are one step. If the file isn't what the
+  step left, undo stops and says so (backups remain). Terminal labels follow
+  the undo. **Redo** ("↷ Redo", `U` or `ctrl-r`) puts an undone step back,
+  under the same rule; a new change, yours or an agent's, drops what's left to
+  redo. After either, the board has the keyboard and a task the step moved (or
+  brought back) is selected.
+- **Notes stay whole.** If an agent adds to a task's notes while you have them
+  open, saving keeps both: your text, then what was added. Cancel keeps the
+  addition too.
+- **A save that fails loses nothing you typed.** A note, a new task's title or
+  a name that couldn't be saved is back in its box when you open it again (for
+  a new task, the next one you add), until the board closes or reloads. Labels
+  go back to what the board says.
+- **Closing the popup** waits for the saves under way, 4s at most. One that
+  failed meanwhile is told in a notification, as the bar goes with the popup.
+  Esc and `cmd-shift-k` are Herdr's own way to close it and don't wait: a
+  change made in the instant before can be lost, but no lock is left behind.
 - **Links** (PRs and Jira issues): pull/merge request links each agent
   printed (GitHub, GitLab, Bitbucket Cloud and Server/Data Center) and Jira
   issue links (`…/browse/KEY-12`). Chips are labelled by repository ("web-app
-  #412", "helm-charts !7") or issue key ("NCA-123"), one per line under the
+  #412", "helm-charts !7") or issue key ("SHOP-123"), one per line under the
   agent's space. Unpicked, a row shows the newest link of each repository (or
   Jira project), newest first, at most three. While the row is picked
   (`enter` on the card; the agents' own number hints hide meanwhile, since
@@ -233,6 +275,22 @@ One full-size view on `canvas`, top to bottom:
   that last had it (so a re-posted PR is fresh again, even in the same
   order); for other agents, when it was seen again after a link that had
   come after it (a screen has no times).
+- **A card's own links** are put there on purpose, by you or by an agent
+  (`corral link`); the ones above are only what an agent printed. They are chips
+  of the same look, labelled as above ("web-app #412", "SHOP-123"), a GitHub PR
+  in its state's color. Any other page is labelled by its host and last part
+  ("wiki.example.com: Release plan", cut at 40 characters; only the host when
+  that part is an id), an issue on GitHub or GitLab as "web-app #7". A click
+  opens one; it neither opens nor drags the card. Only `http` and `https`. A PR
+  or a Jira issue is kept without what follows its number (`/files`,
+  `/overview`, `?…`, `#…`), and a GitHub link always as `https://github.com/…`,
+  its owner and repository compared without case, so it is on a card once. A link can be on several
+  cards. No status is stored.
+  - **Keep one an agent mentioned:** pick the agent; "keep" after a link puts it
+    on the card ("on card": a click takes it off again). By key: `p`, then its
+    number.
+  - **Take one off:** its "×", or `p` on the card, `x`, then its number. `p` and
+    a number opens it. Both are undo steps.
 - **Filter:** shows tasks whose title, notes or agent names contain the text,
   and Inbox entries whose name does.
 - **Keys** (only while the board has the keyboard; text fields take every key):
@@ -251,9 +309,10 @@ One full-size view on `canvas`, top to bottom:
   | `e` | rename the card (an Inbox entry: make it a task, which is then selected) |
   | `i` | edit the card's notes |
   | `a` | launch an agent from the card |
-  | `enter` | pick one of the card's agents: `j` `k` move, `enter` goes to it or resumes it, `1`–`9` open its links, `a` opens the launch form, `d`/`x` take it off the task, anything else leaves (only `h` `l` carry on) |
+  | `enter` | pick one of the card's agents: `j` `k` move, `enter` goes to it or resumes it, `1`–`9` open its links, `p` then `1`–`9` keeps one on the card (again: takes it off), `a` opens the launch form, `d`/`x` take it off the task, anything else leaves (only `h` `l` carry on) |
   | `t` | on an Inbox agent: add it to an existing task. Move to the task with the usual keys; `enter` adds it, `esc` cancels (the bottom bar says so) |
   | `1`–`9` | go to (or resume) the card's Nth agent |
+  | `p` | the card's own links by number: `1`–`9` opens one, `x` (or `d`) first takes it off instead |
   | `x` | archive the card |
   | `d` | delete the card (asks) |
   | `X` | archive everything in Done (asks) |
@@ -299,7 +358,51 @@ One full-size view on `canvas`, top to bottom:
   over the layout's board, boards in two windows), one keeps the records
   (rejoining agents, session ids, links), claimed through
   `shared("corral.keeper")` and taken over after 75s of silence, so two
-  copies' automatic saves don't wipe each other's undo history.
+  copies don't do the same work twice.
+- **The `corral` command** (`corral-board/bin/corral`) is the board for agents
+  and scripts. `corral --skill` is its manual, `--json` works everywhere, and
+  every change names the terminal it came from.
+
+  | Command | What it does |
+  |---|---|
+  | `corral ls [--column C] [--link TEXT] [--stale DAYS] [--activity] [--talk]`, `show <task> [--talk]`, `me`, `columns` | read; `me` is the task of the terminal it runs in. `--link` finds a card by an issue key, a URL or a PR (`web-app#12`), whole names only |
+  | `corral ls --archive` | archived and deleted tasks |
+  | `corral inbox` | running agents on no task, as the Inbox shows them |
+  | `corral changes [--as NAME] [--peek]` | what is different since this reader last asked |
+  | `corral log [task] [--since 2d] [--limit N]` | who changed what, newest first |
+  | `corral add "Title" [--column C] [--note TEXT] [--link URL]… [--space S]` | a new task, last in the column (default: the first column) |
+  | `corral note <task> TEXT` | adds to the notes on a new line; `-` reads stdin |
+  | `corral move <task> <column>` | to the end of that column |
+  | `corral link <task> <url>…`, `corral unlink <task> <url>` | the card's own links |
+  | `corral rename <task> "Title"`, `corral archive <task>`, `corral restore <task>` | as on the board. Archiving is refused while an agent works on the task, unless `--force` |
+  | `corral start <task> [MESSAGE] [--agent CMD] [--space S] [--cwd DIR] [--bare]` | starts an agent for the task, as Launch does, in a tab at the end of the space; you stay where you are |
+  | `corral resume <task> [terminal]` | an ended agent again, as Resume does, without going to it. Refused while it runs, when several could be meant, and when Claude's conversation is no longer on disk |
+  | `corral attach <task> <terminal>` | puts a running agent on a task; it leaves its old one |
+
+  A task is named by id, `me`, or its title (any case; a part, if only one
+  matches), a column by id or name. It never deletes a task or replaces notes. It
+  refuses to write a board with a newer schema or broken JSON, one past 1 MiB,
+  and while the board is in demo mode.
+  - In its JSON a task's `links` are the card's own; the ones an agent printed
+    are that agent's `mentioned`.
+  - `start` with a message adds a block after it: the card's title, id and links,
+    `corral me`, `corral --skill`, and to run `corral link` for a pull request or
+    a ticket it makes. Not with `--bare`, nor on another machine, nor after a
+    slash command (it would become its arguments).
+  - `--activity`: when the person or the agent last said something in a Claude
+    conversation on this computer; `--talk`: also the last message to
+    the agent and the last from it, marked as quoted data. The one to it may be
+    another agent's; one that `corral start` sent is marked. What corral or the
+    launch form added to it is left out. Read from the transcript's end; tool calls, summaries,
+    sub-agents, bare slash commands and notifications don't count, and the file's own time is
+    never used (a resume changes it). `--stale` goes by the later of that and
+    `updated`. A conversation that is gone is said to be missing.
+  - `changes` compares the board with the snapshot it kept for this reader: the
+    caller's task, else its terminal (with the time it was made, as addresses are
+    used again), or the `--as` name. Tasks, columns, notes, links, agents and
+    their states; not sessions, folders, mentioned links or the order in a column.
+    The first time there is nothing to compare with. `--peek` doesn't count as
+    having asked.
 
 ## Built from
 
@@ -309,15 +412,18 @@ One full-size view on `canvas`, top to bottom:
   "none", "title": "Corral Board", "focusable": true, "overlay": { "kind":
   "window", "width": 0.9, "height": 0.85 } }`, `jsconfig.json` (`checkJs`).
   Plain JavaScript, no npm packages, no bundler.
+- **`bin/corral`** (next to `mods/`): one Python 3.9+ file, standard library
+  only, linked into a folder on the PATH. Its version is the board's `BUILD`,
+  read from `main.js`.
 - **Props:** none → the board; `{ role: "pill" }` → the corral layout's
   Board button in the top bar ("Board", or "Terminals" while the board
   shows; a blocked-color badge counting agents that need you or are done
   and unseen, sub-agents left out), which also receives `corral-board.toggle`: it is always
   on screen, and Herdr delivers a mod's commands only to copies on screen.
 - **State:** `~/.config/herdr-app/corral/board.json`, read with
-  `readTextFile`, written with `writeTextFile(path, text, expected)` (refused
-  when stale: reload, re-apply, retry up to 3 times), watched with
-  `watchFolder`. Before each save the replaced version goes to
+  `readTextFile`, written under the lock with `writeTextFile(path, text,
+  expected)` (refused when stale: reload, re-apply, retry up to 3 times),
+  watched with `watchFolder`. Before each save the replaced version goes to
   `corral/backups/board-<UTC time>.json`; the newest 50 are kept. Not inside
   the mod folder: a write there would reload the mod.
 
@@ -329,7 +435,10 @@ One full-size view on `canvas`, top to bottom:
       "space": "spfa98…", "created": 1793614046059, "updated": 1793614046059,
       "agents": [ { "address": "t7", "app": "claude-code", "name": "Fix login",
                     "space": "spfa98…", "started": 1793614046059,
-                    "session": "531369f2-…", "cwd": "/Users/me/dev/app" } ] } ],
+                    "session": "531369f2-…", "cwd": "/Users/me/dev/app" } ],
+      "links": [ "https://github.com/o/web-app/pull/12" ],
+      "by": { "who": "Claude Code", "address": "t4", "at": 1793614046059,
+              "what": "moved from To do" } } ],
     "archive": [],
     "prefs": { "confirmDone": true, "customCommand": "pi --model x" } }
   ```
@@ -337,13 +446,59 @@ One full-size view on `canvas`, top to bottom:
   Order within a column is order in `tasks`. Ids are never reused. `session`
   and `cwd` are set only for Claude agents whose conversation is on disk. On
   load, a lower `schema` runs each migration in turn; a higher one shows the
-  board read-only with a banner and never writes.
+  board read-only with a banner and never writes. `links` (the card's own) is left out when there are none. What
+  isn't a web link in there, or isn't a task in `archive`, is left alone and stays.
+  `resuming` (`<ms epoch>:<random>`) is on an agent's row while it is resumed: written
+  under the lock before the new terminal is asked for, gone with the new address or a
+  failure, void after 90s. It is bookkeeping: no undo step, no log line. `by` is set by each `corral`
+  write (`who` is the terminal's name or its agent's, "corral" when unknown)
+  and dropped when you move the card.
+- **Lock:** `corral/board.lock`, taken by the board and by `corral` around each
+  save (read, change, compare, write), never while waiting for a program or a
+  person; the backup is made after it is let go. It is a symlink whose target
+  is its owner's token, `<random>:<ms epoch>:<who>`: making a symlink is atomic
+  and carries its content. The board makes it with `ln -s`, `corral` with
+  `os.symlink`. Taken already: try again every few tens of ms for 3s, then give
+  up with nothing written. Saves of one window queued behind one that gave up
+  get a single try each, so a busy board fails them all in about 3s. Just
+  before writing, and before releasing, check that it still holds your token.
+  Older than 15s, its holder is dead. To remove it, take a guard,
+  `board.lock.takeover` (a symlink of the same kind), read the lock again, and
+  delete it only if it is still the one judged dead; then let the guard go and
+  take the lock the usual way. A dead guard is removed in the same way, under a
+  guard named after its token. The compare before the write stays, for older
+  boards and editors that don't lock. Where `ln` doesn't work at all, the board
+  saves without the lock. The board runs its own saves and reloads one after
+  another.
+- **Log:** `corral/log.jsonl`, one JSON line per change, added by the board and by
+  `corral` after a save: `{ at, by, what, task, title, from, to, url, agent, name }`,
+  the last ones where they apply. `by` is `"person"` or `{ who, address }`. An undo
+  or redo has the changes it made and `undid` or `redid`: whose change that was
+  (`null`: not known). It says that notes changed, never what they say. A save that
+  changes several things has a line for each; one that changes nothing it follows
+  ("Don't ask again", say) has none. Not in it: the board's own bookkeeping, edits of the
+  file by hand, changes by boards from before the log, and one cut off right after
+  its save (the window closed, a crash). Lines that can't be read are skipped.
+  - Both compare the board before and after (`snapshot`, `differences`; the same in
+    `store.js` and `bin/corral`, and what `corral changes` uses). An agent just
+    started counts as new even when the 30s check added its row first.
+  - Lines written at the same moment don't mix: each write is one `write` of at most
+    4000 bytes to a file opened for appending. `corral` does that itself, the board
+    with `sh -c 'cat >> "$2" <<EOF…'` and the text as an argument, never as shell
+    text. The board writes after the lock is let go.
+  - Past 512 KiB the next save renames it to `log.1.jsonl` (replacing that one),
+    under the lock; a line being added then ends up in the renamed file. So both
+    together stay near 1 MiB. A log that can't be written fails nothing.
+- **Readers:** `corral/readers/<name>-<hash>.json`, what each reader of `corral
+  changes` last saw. Not used for 90 days: dropped.
 - **Binding:** the task lists the agent's address, and the terminal carries
   `corral.task=<task id>` (`hc label <t> corral.task=<id>`; `corral.task=`
   removes it). Every 30s, live terminals that carry the label and run an agent
   (`report.app`) rejoin their task if it lost them. A listed address counts as
   that agent only while its terminal still carries the task's label and runs
-  an agent; otherwise the row is "ended".
+  an agent; otherwise the row is "ended". A live agent on a row whose terminal
+  lost the label (a failed `hc label`) gets it back at the same check, unless
+  the terminal is younger than the row (another one with an old address).
 - **Session ids:** a row gets its agent's conversation (`session`, `cwd`)
   the moment the agent joins a task, when the board knows it already (an
   Inbox agent made into a task or dropped on one), and at every 30s check
@@ -398,7 +553,7 @@ One full-size view on `canvas`, top to bottom:
 - **Herdr data:** `agents()`, `terminals()`, `spaces()`, `machines()`,
   `knownAgents()`, `theme()`, `layout()`, `focused()`, `shared()`.
   **Commands:** `layout.select`, `pane.focus`. **Programs:** `herdr-app`,
-  `hc`, `find`, `tail`, `ls`, `rm`, `mkdir`. No network.
+  `hc`, `find`, `tail`, `ls`, `rm`, `mkdir`, `ln`, `readlink`, `sh`. No network.
 
 ## Demo mode
 
@@ -444,6 +599,40 @@ reload again.
 - **A bad read must not end in a write.** A parse error sets read-only; a
   good read clears it, and a save whose retry reloads into read-only stops
   (else it wrote the old board over a half-saved hand edit).
+- **A reload during your own save looks like someone else's change.** The folder
+  watch fires between the write and the board noting what it wrote; the save
+  then became an outside undo step too. Saves and reloads go through one queue.
+- **Replay bookkeeping row by row.** Copying a task's whole agents list onto
+  older versions put an agent into the version from before its launch, so
+  undoing the launch left it there.
+- **"Try again" after a failed launch starts a second agent.** The tab exists
+  before the row is saved. The message says the agent runs; its label brings it
+  onto the card.
+- **Set a label, then fail to save, and the 30s rejoin applies half the
+  change.** After the last queued change that touches an agent, its label is set
+  from the board as it then stands. Not after each: a failed one would undo the
+  label of a later one still to be saved. Herdr's data shows a new label late,
+  so the rejoin goes by the one just set, and looks again inside its save.
+- **Closing a popup cancels its tasks,** a half-done save included. `close(cx)`
+  gets 250ms, too little to finish one: it only lets the lock go, with one
+  program that runs on by itself.
+- **Moving a dead lock aside to look at it is a race.** A live one can be moved
+  by mistake, and its owner then can't release it, or a third one gets in.
+  Hence the guard, and looking again under it.
+- **A shell's `printf >> log` may split a text over two writes,** and another
+  program's line lands between them. `cat` passes on what it read in one, so the
+  log goes through a here-document, a small piece at a time.
+- **A transcript's last line can be from a tool, a summary or a sub-agent,** and
+  its file time from a mere resume. Look for the last real message, from the end:
+  the files grow to many MB.
+- **An event's `cx` is stale once its handler returned,** so also after its first
+  `await`. Anything that waits runs in `cx.spawn` with that task's own `cx`; a
+  test fires every handler with one that ends.
+- **`herdr-app check` runs `init` for real and quits at once,** which could
+  leave the lock behind: the board doesn't save while `checking()`.
+- **`tab.new` without `folder` uses the folder of the terminal the person has
+  focused.** `corral start` always passes one: `--cwd`, else the space's first
+  terminal's folder, else where the space was made.
 
 - **Take the keyboard once per request, never per render.** As a popup
   (`mod.open:corral-board`) nothing sets `corral.focusAt`; a check that
@@ -592,5 +781,18 @@ reload again.
   asks first.
 - Deleting a non-empty column is refused; Clear empties Done into `archive`.
 - Every save adds a file to `corral/backups/`; never more than 50.
+- `corral move <task> done` in a terminal moves the card at once, the card says
+  who did it, and one `u` puts it back.
+- With `ln -s "x:$(date +%s)000:me" corral/board.lock`, a move on the board
+  doesn't happen and the bottom bar says the board was busy; 15s later it works.
+- `python3 -m unittest discover tests` passes.
 - Editing `board.json` by hand shows on the board without a restart; a
   `schema: 99` board opens read-only and is never written.
+- `corral link <task> <PR URL>/overview` shows a chip under the title at once, the
+  same URL again adds none, a click on the chip opens it without moving the
+  card, its "×" takes it off, and `u` brings it back.
+- With `corral` installed the launch form's first message is filled in, the
+  cursor on the line after it; Enter sends it, and a cleared box sends nothing.
+- `corral log` shows a card you dragged as "the person", an agent's
+  `corral move` under its name, and your undo of that as undoing its change.
+- `corral changes` twice in a row says "Nothing changed" the second time.

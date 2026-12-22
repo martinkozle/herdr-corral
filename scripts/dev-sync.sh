@@ -15,3 +15,9 @@ done
 for l in "$root"/layouts/*.json; do
   cp "$l" "$home/layouts/"
 done
+# The corral command, where it is installed: refresh a copy of ours, never put one there. A link (into this
+# repo, say) or another program of that name is left alone.
+bin="$HOME/.local/bin/corral"
+if [ -f "$bin" ] && [ ! -L "$bin" ] && grep -q 'Corral Board from a terminal' "$bin"; then
+  cp "$root/corral-board/bin/corral" "$bin.new" && chmod +x "$bin.new" && mv "$bin.new" "$bin"
+fi

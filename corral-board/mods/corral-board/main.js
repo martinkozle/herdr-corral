@@ -3,9 +3,9 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
-import { agents, terminals, spaces, panes, machines, theme, run, exec, hc, props, layout, closeOverlay, nextCommand, knownAgents, watchFolder, focused, shared, setShared, readTextFile, settings } from "herdr";
-import { Store, newId, DIR } from "./store.js";
-import { Cache, warmth, warmthColor, prLinks, prLabel, linkGroup, repoOf, groupUrl } from "./cache.js";
+import { agents, terminals, spaces, panes, machines, theme, run, exec, hc, props, layout, closeOverlay, nextCommand, knownAgents, watchFolder, focused, shared, setShared, readTextFile, settings, notify } from "herdr";
+import { Store, newId, mergeNotes, taskLinks, archived, claimed, newClaim, DIR } from "./store.js";
+import { Cache, warmth, warmthColor, prLinks, prLabel, linkGroup, linkLabel, linkKey, tidyUrl, repoOf, groupUrl } from "./cache.js";
 import { Codex } from "./codex.js";
 import { GhPrs } from "./gh.js";
 
@@ -24,7 +24,7 @@ const INBOX = "inbox";
 const CUSTOM = "__custom";
 // In notes and the first message, Enter saves / launches and Shift+Enter is a new line, as in Claude Code.
 // Bump on every change: shown in the header and the ? bar, to see which build is running.
-const BUILD = "0.1.19";
+const BUILD = "0.1.20";
 
 // Demo mode, for screenshots: with corral/demo.json present the board shows that file's board, spaces and
 // agents instead of the real ones, and saves, labels and polls nothing. See RECIPE "Demo mode".
@@ -133,11 +133,50 @@ function waited(status, term, now) {
   return `waiting ${ago(at, now)}`;
 }
 
+// The last thing an agent did to a task with the `corral` command, for a day: "Claude Code (t4) moved it from
+// To do · 5m". Null when there's none, or the person moved the card since (place drops the mark).
+function byLine(by, now) {
+  if (!by?.what || typeof by.at !== "number" || now - by.at > 86400000) return null;
+  const what = String(by.what).replace(/^(moved|created|renamed|restored)\b/, "$1 it");
+  return `${by.who || "corral"}${by.address ? ` (${by.address})` : ""} ${what} · ${ago(by.at, now)}`;
+}
+
+// What an undo took back, for the bar: "t4's change to Fix login".
+function agentsDid(list) {
+  const who = [...new Set(list.map((x) => x.by.address ?? x.by.who ?? "corral"))].join(", ");
+  const title = [...list[0].title];
+  return list.length === 1 ? `${who}'s change to ${title.length > 60 ? `${title.slice(0, 59).join("")}…` : list[0].title}` : `changes to ${list.length} tasks by ${who}`;
+}
+
+// When an agent was started but its row couldn't be saved. Not "try again": that would start a second one. It
+// is labelled, so the next check puts it on the card.
+const started = (why) => `The agent runs, but its card couldn't be updated: ${why}. It shows up there within a minute.`;
+
 // A GitHub PR's chip takes GitHub's own color for its state (a draft: the theme's muted).
 const PR_COLOR = { open: "#3fae6a", merged: "#8b7cf6", closed: "#f85149" };
 
 // A row's links, oldest mention first: { u, at } (at: last mentioned, ms). Older boards stored bare URLs.
 const linksOf = (r) => (r.links ?? []).map((l) => (typeof l === "string" ? { u: l, at: null } : l));
+
+// What may have made a tab although Herdr's answer didn't come (too late, say): not to be tried again blindly.
+class MaybeStarted extends Error {}
+
+// A new tab with an agent; its terminal's address.
+async function openTab(args) {
+  let r;
+  try { r = await exec("herdr-app", ["do", "tab.new", JSON.stringify(args)], { timeout: 60000 }); } catch (e) { throw new MaybeStarted(String(e?.message ?? e)); }
+  let res = {};
+  try { res = JSON.parse(r.stdout || "{}") ?? {}; } catch (_e) { /* cut off */ }
+  if (r.code === 0 && res.terminal) return res.terminal;
+  const why = res.error?.message ?? res.error ?? (r.stderr || "Herdr named no terminal");
+  // Stopped on the way (a signal, or 128 and up as shells say it), or done without naming the terminal.
+  throw new (r.code > 0 && r.code < 124 ? Error : MaybeStarted)(why);
+}
+
+// Whether a live terminal can still be this row's: one much younger is another that got the same address.
+const itsOwn = (row, term) => term?.state === "live" && !(term.created_ms > row.started + 60000);
+// A terminal opened for this row under a minute ago, whose agent hasn't reported yet.
+const isStarting = (row, term) => itsOwn(row, term) && !term.report?.app && Math.abs(Date.now() - row.started) < 60000;
 
 // The links shown on a row that isn't picked: the newest of each repository (or Jira project), newest
 // first, at most three. Picked: all of them, newest first, each numbered.
@@ -187,7 +226,8 @@ export default class Board extends View {
       cx.spawn(async (cx) => { for (;;) { if ((await nextCommand()) === "toggle") { flip(); askFocusSoon(cx); } cx.notify(); } });
       return;
     }
-    this.store = new Store();
+    const timer = cx.timer;
+    this.store = new Store((ms) => new Promise((resolve) => { timer.after(ms, () => resolve()); }));
     this.cache = new Cache();
     this.codex = new Codex();
     this.gh = new GhPrs();
@@ -206,6 +246,13 @@ export default class Board extends View {
     this.bodyH = new Map();
     this.cardH = new Map();   // card (or draft-<column>) → px
     this.bar = null;       // the bottom prompt: confirm, move picker or help
+    this.alert = null;     // a change that couldn't be saved, said in its own bar (a question may be open in the other)
+    this.unsaved = new Map(); // task id → { text, before }: notes that couldn't be saved, back in the box when it opens
+    this.names = new Map(); // the same for names: "new", "newcolumn" or "<kind>:<id>" → the texts typed, oldest first
+    this.holds = new Map(); // address → { n, was }: changes that label this agent, not done yet, and its label before them
+    this.sent = new Map();  // address → { id, at }: the label last asked for, which Herdr's data may not show yet
+    this.labelTail = Promise.resolve();
+    this.working = 0;       // saves and label calls not done yet: see work and closePopup
     this.known = {};       // knownAgents per machine
     this.launch = null;    // the open card's launch form
     this.colMenu = null;
@@ -258,9 +305,9 @@ export default class Board extends View {
       await this.cache.refresh(src.terminals(), cx, () => {});
       await this.codex.refresh(src.terminals(), new Set(machines().filter((m) => m.name && m.layout === "ready").map((m) => m.name)));
       // Every copy asks for its own PR states (they live in memory only), newest links first.
-      await this.gh.refresh(this.board.tasks.filter((x) => !x.archived).flatMap((x) => x.agents.flatMap((r) => linksOf(r).map((l) => l.u))).reverse());
+      await this.gh.refresh(this.board.tasks.filter((x) => !x.archived).flatMap((x) => [...x.agents.flatMap((r) => linksOf(r).map((l) => l.u)), ...taskLinks(x)]).reverse());
       // With several copies open (a popup over the layout's board, boards in two windows), one keeps the
-      // board's records: two writing them at once would each wipe the other's undo history. A copy takes over
+      // board's records: two writing them at once would only do the same work twice. A copy takes over
       // once the keeper has been quiet for two ticks (closed).
       this.copyId ??= newId("v");
       const keeper = shared("corral.keeper");
@@ -319,16 +366,93 @@ export default class Board extends View {
     if (shown && (!this.boxJustFocused() || this.lastBox === closing)) this.focus.focus();
   }
   task(id) { return this.board.tasks.find((t) => t.id === id); }
-  change(fn, cx) { cx.spawn(async (cx) => { await this.store.change(fn); cx.notify(); }); }
+  // A change the person made, in the background. addrs: the agents it labels (labels are set at once, so the
+  // card is right before the save is done). failed: runs when it couldn't be saved. say: what the bar says then.
+  change(fn, cx, how) {
+    for (const a of how?.addrs ?? []) {
+      const h = this.holds.get(a);
+      if (h) h.n++;
+      else this.holds.set(a, { n: 1, was: src.terminals().find((x) => x.address === a)?.labels?.["corral.task"] ?? null });
+    }
+    this.work(cx, async (cx) => { await this.save(fn, how); cx.notify(); });
+  }
 
-  // Live terminals labelled for a task rejoin it, even if the file lost them.
+  // Runs a save in the background, counted from the moment it's asked for: closing the popup waits for it.
+  work(cx, fn) {
+    this.working++;
+    cx.spawn(async (cx) => { try { await fn(cx); } finally { this.working--; } });
+  }
+
+  // Saves a change the person made; one that couldn't be saved isn't applied, and the bottom bar says so.
+  // fresh: see Store.change.
+  async save(fn, { addrs = [], fresh, failed, say = (why) => `Couldn't save that change: ${why}. Try again.` } = {}) {
+    const ok = await this.store.change(fn, { fresh });
+    for (const a of addrs) this.settle(a);
+    if (ok === true) return true;
+    this.follow = null;
+    if (ok === false) this.alert = say(this.store.why);
+    failed?.();
+    return false;
+  }
+
+  // A change that labels this agent is done. After the last of them its label follows the board as it now
+  // stands: some may have failed, and the 30s rejoin goes by the label. Not after each: an earlier one that
+  // failed would undo the label of a later one still to be saved.
+  settle(address) {
+    const h = this.holds.get(address);
+    if (!h || --h.n > 0) return;
+    this.holds.delete(address);
+    const on = this.board.tasks.filter((t) => t.agents.some((r) => r.address === address)).map((t) => t.id);
+    // Another task may hold an old row of it: the one asked for counts, else the one it was on.
+    const want = this.sent.get(address)?.id ?? null;
+    this.label(address, on.includes(want) ? want : on.includes(h.was) ? h.was : on[0] ?? null);
+  }
+
+  // Closes the popup once its saves are done: closing cancels them. A lock someone holds can't keep it open
+  // (4s at most); a change that failed meanwhile is told in a notification, as its bar goes too.
+  async closePopup() {
+    const id = props()?.overlay;
+    if (!id || this.closing) return;
+    if (this.working) {
+      this.closing = true;
+      this.alert = null;
+      for (const until = Date.now() + 4000; this.working && Date.now() < until;) await this.store.sleep(20);
+      const lost = this.alert ?? (this.working ? "Changes made just before the board closed may not have been saved: the board was busy." : null);
+      if (lost) notify({ title: "Corral Board", body: lost, level: "error" });
+      this.closing = false;
+    }
+    closeOverlay(id);
+  }
+
+  // Herdr's last call as this copy goes, however it was closed.
+  async close(_cx) { await this.store?.close(); }
+
+  // The task an agent's label names, counting one just set that Herdr's data doesn't show yet.
+  labelOf(term) {
+    const shown = term?.labels?.["corral.task"] || null;
+    const s = this.sent.get(term?.address);
+    if (!s) return shown;
+    if (s.id === shown || Date.now() - s.at > 10000) { this.sent.delete(term.address); return shown; }
+    return s.id;
+  }
+
+  // Live terminals labelled for a task rejoin it, even if the file lost them; one that is on a task but lost its
+  // label gets it back.
   async adopt() {
     const missing = [];
+    const bare = new Set();
     for (const t of src.terminals()) {
-      const id = t.labels?.["corral.task"];
+      // Only terminals running an agent rejoin: a shell left after its agent exited is not one. An agent whose
+      // change isn't saved yet waits for that.
+      if (t.state !== "live" || !t.report?.app || this.holds.has(t.address)) continue;
+      const id = this.labelOf(t);
       const task = id && this.task(id);
-      // Only terminals running an agent rejoin: a shell left after its agent exited is not one.
-      if (task && t.state === "live" && t.report?.app && !task.agents.some((a) => a.address === t.address)) missing.push([id, t]);
+      if (task) { if (!task.agents.some((a) => a.address === t.address)) missing.push([id, t]); continue; }
+      // On a card without its label (the label call failed after a launch or a resume): it would show as ended
+      // for good. Taken off a task by hand, its row is gone, so it stays in the Inbox. A terminal younger than
+      // the row is another one that got the same address.
+      const on = this.board.tasks.find((x) => x.agents.some((r) => r.address === t.address && !(t.created_ms > r.started + 60000)));
+      if (on) { bare.add(t.address); this.label(t.address, on.id); }
     }
     // An agent in no task that runs the conversation of an ended row (resumed by hand: `claude --resume <id>`)
     // goes back on that row instead of waiting in the Inbox.
@@ -336,28 +460,37 @@ export default class Board extends View {
     const ags = new Map(src.agents().map((a) => [a.address, a]));
     const back = [];
     for (const t of terms.values()) {
-      const lb = t.labels?.["corral.task"];
-      if (t.state !== "live" || t.parent || (lb && this.task(lb))) continue;
+      const lb = this.labelOf(t);
+      if (t.state !== "live" || t.parent || bare.has(t.address) || this.holds.has(t.address) || (lb && this.task(lb))) continue;
       const s = this.sessionOf(t);
       if (!s) continue;
       for (const task of this.board.tasks) {
-        const r = task.agents.find((x) => x.session === s.session && x.address !== t.address && this.rowState(task, x, terms, ags).state === "ended");
+        const r = task.agents.find((x) => x.session === s.session && x.address !== t.address && !bare.has(x.address) && this.rowState(task, x, terms, ags).state === "ended");
         if (r && !back.some((x) => x[1] === r.address)) { back.push([task.id, r.address, t]); break; }
       }
     }
     if (!missing.length && !back.length) return;
-    for (const [id, , t] of back) await hc(["label", t.address, `corral.task=${id}`]).catch(() => {});
-    await this.store.change((b) => {
+    // This may have waited behind other saves: whatever was found above is looked at again on the board being
+    // saved, or an agent just moved (or put back, its move having failed) would get a second row.
+    const now = (t) => (this.holds.has(t.address) ? undefined : this.labelOf(src.terminals().find((x) => x.address === t.address)));
+    let done = [];
+    const saved = await this.store.change((b) => {
+      done = [];
       for (const [id, t] of missing) {
         const task = b.tasks.find((x) => x.id === id);
+        if (now(t) !== id) continue;
         // A terminal can have no title yet (just started): fall back to its program, then the task.
         if (task && !task.agents.some((a) => a.address === t.address)) task.agents.push({ address: t.address, app: t.report?.app ?? null, name: t.title || t.program?.name || task.title, space: t.labels?.["herdr.space"] ?? null, started: t.created_ms ?? Date.now(), ...this.sessionOf(t) });
       }
       for (const [id, addr, t] of back) {
+        const lb = now(t);
+        if (lb === undefined || (lb && b.tasks.some((x) => x.id === lb)) || b.tasks.some((x) => x.agents.some((a) => a.address === t.address))) continue;
         const r = b.tasks.find((x) => x.id === id)?.agents.find((a) => a.address === addr);
-        if (r) { r.address = t.address; r.space = t.labels?.["herdr.space"] ?? r.space; r.started = t.created_ms ?? Date.now(); }
+        if (r) { delete r.resuming; r.address = t.address; r.space = t.labels?.["herdr.space"] ?? r.space; r.started = t.created_ms ?? Date.now(); done.push([id, t]); }
       }
     }, { auto: true });
+    // Labelled only once saved: a label without its row would come back as a second row at the next check.
+    if (saved) for (const [id, t] of done) await this.label(t.address, id);
   }
 
   // The conversation a live Claude or Codex terminal runs, as row fields ({ session, cwd, app }), or null.
@@ -448,37 +581,41 @@ export default class Board extends View {
       if (!tk) return;
       b.tasks = b.tasks.filter((x) => x.id !== task.id);
       b.archive.push({ ...tk, archived: now, ...(deleted ? { deleted: now } : {}) });
-      b.archive = b.archive.filter((x) => !x.deleted || now - x.deleted < 30 * 86400000);
+      b.archive = b.archive.filter((x) => !x?.deleted || now - x.deleted < 30 * 86400000);
     }, cx);
   }
 
   restore(id, cx) {
     this.change((b) => {
       let i = b.archive.length - 1;
-      while (i >= 0 && b.archive[i].id !== id) i--;
+      while (i >= 0 && b.archive[i]?.id !== id) i--;
       if (i < 0) return;
       const [x] = b.archive.splice(i, 1);
       delete x.archived; delete x.deleted;
+      delete x.by; // you did this: the card no longer says who archived it
       if (!b.columns.some((c) => c.id === x.column)) x.column = b.columns[0].id;
       x.updated = Date.now();
       b.tasks.push(x);
     }, cx);
   }
 
-  // Undoes this window's last change to the board. Terminal labels follow, or the 30s rejoin would
-  // put an agent back where the undo took it from.
+  // Undoes the last change to the board since this window opened, yours or an agent's. Terminal labels follow,
+  // or the 30s rejoin would put an agent back where the undo took it from.
   // The board keeps the keyboard, and a task the step moved (or brought back) is selected.
   undo(cx, redo = false) {
-    cx.spawn(async (cx) => {
+    this.work(cx, async (cx) => {
       const r = await (redo ? this.store.redo() : this.store.undo());
       this.focus.focus();
       const word = redo ? "redo" : "undo";
+      if (r === "failed") { this.alert = `Couldn't ${word}: ${this.store.why}. Try again.`; cx.notify(); return; }
       if (!r || r === "changed") {
-        this.bar = { kind: "note", text: r ? `The board changed elsewhere since, so ${word} stopped. Older versions are in corral/backups.` : redo ? "Nothing to redo." : "Nothing to undo (only this window's changes, since it opened)." };
+        this.bar = { kind: "note", text: r ? `The board changed elsewhere since, so ${word} stopped. Older versions are in corral/backups.` : redo ? "Nothing to redo." : "Nothing to undo (only changes since this window opened)." };
         cx.notify(); return;
       }
+      if (r.agents.length) this.bar = { kind: "note", text: `${redo ? "Redid" : "Undid"} ${agentsDid(r.agents)}` };
       // The task the step moved: back, to another column, or within one (its "updated" changes when placed).
-      const moved = r.to.tasks.find((x) => { const o = r.from.tasks.find((y) => y.id === x.id); return !o || o.column !== x.column || o.updated !== x.updated; });
+      const moved = r.to.tasks.find((x) => { const o = r.from.tasks.find((y) => y.id === x.id); return !o || o.column !== x.column || o.updated !== x.updated; })
+        ?? r.to.tasks.find((x) => r.agents.some((y) => y.id === x.id));
       const c = moved ? r.to.columns.findIndex((col) => col.id === moved.column) + 1 : 0;
       if (c > 0) { this.follow = { id: moved.id, c }; this.sel = { c, i: Infinity }; this.pickAgent = null; }
       const owner = (b) => { const m = new Map(); for (const t of b.tasks) for (const a of t.agents) m.set(a.address, t.id); return m; };
@@ -493,7 +630,7 @@ export default class Board extends View {
   // The Archive view's rows: newest first, through the filter.
   archived() {
     const f = this.filter;
-    return [...this.board.archive].reverse().filter((x) => !f || `${x.title}\n${x.notes ?? ""}\n${(x.agents ?? []).map((a) => a.name).join("\n")}`.toLowerCase().includes(f));
+    return archived(this.board).reverse().filter((x) => !f || `${x.title}\n${x.notes ?? ""}\n${(x.agents ?? []).map((a) => a.name).join("\n")}`.toLowerCase().includes(f));
   }
 
   archiveKey(k, cx) {
@@ -531,40 +668,77 @@ export default class Board extends View {
     const here = src.spaces().filter((s) => (s.machine ?? null) === m);
     const space = here.find((s) => s.id === (row.space ?? task?.space)) ?? here.find((s) => s.active) ?? here[0];
     if (!task || !row.session) return;
-    if (!space) { this.bar = { kind: "note", text: `Couldn't resume: no space open on ${m ?? "this computer"}` }; cx.notify(); return; }
+    const cant = (why) => { this.bar = { kind: "note", text: `Couldn't resume: ${why}` }; cx.notify(); };
+    if (!space) { cant(`no space open on ${m ?? "this computer"}`); return; }
+    const busy = this.running(row);
+    if (busy) { cant(busy); return; }
+    // Claimed first, in the file: another window or `corral resume` may be about to start the same one.
+    const token = newClaim();
+    const mine = () => this.task(taskId)?.agents.find((a) => a.resuming === token);
+    const ok = await this.store.change((b) => {
+      const x = b.tasks.find((t) => t.id === taskId)?.agents.find((a) => a.address === row.address && a.session === row.session);
+      if (x && !b.tasks.some((t) => t.agents.some((a) => a.session === row.session && claimed(a)))) x.resuming = token;
+    }, { auto: true });
+    if (!ok || !mine()) { cant(ok ? "it was resumed or taken off the card just now" : ok === false ? this.store.why : "the board can't be saved"); return; }
     try {
       const argv = row.app === "codex" ? ["codex", "resume", row.session] : ["claude", "--resume", row.session];
       const args = { space: space.id, name: row.name, argv };
       if (row.cwd) args.folder = row.cwd;
-      const r = await exec("herdr-app", ["do", "tab.new", JSON.stringify(args)]);
-      const out = JSON.parse(r.stdout || "{}");
-      if (r.code !== 0 || !out.terminal) throw new Error(out.error ?? (r.stderr || "no terminal"));
-      await hc(["label", out.terminal, `corral.task=${taskId}`]);
-      await this.store.change((b) => {
-        const x = b.tasks.find((t) => t.id === taskId)?.agents.find((a) => a.address === row.address && a.session === row.session);
-        if (x) { x.address = out.terminal; x.space = space.id; x.started = Date.now(); }
-      });
+      const terminal = await openTab(args);
+      await hc(["label", terminal, `corral.task=${taskId}`]);
+      await this.save((b) => {
+        const tk = b.tasks.find((t) => t.id === taskId);
+        const x = tk?.agents.find((a) => a.address === row.address && a.session === row.session);
+        if (!x) { for (const a of tk?.agents ?? []) if (a.address === terminal) delete a.resuming; return; }
+        delete x.resuming;
+        // The 30s check may have added the new terminal (it is labelled) while this waited to save.
+        tk.agents = tk.agents.filter((a) => a.address !== terminal);
+        x.address = terminal; x.space = space.id; x.started = Date.now();
+      }, { fresh: terminal, say: started });
       this.press = this.drag = this.over = this.outside = null;
-      run("pane.focus", { terminal: out.terminal });
-      if (props()?.overlay) closeOverlay(props().overlay);
+      run("pane.focus", { terminal });
+      if (props()?.overlay) this.closePopup();
       else flip("main", false);
     } catch (e) {
-      this.bar = { kind: "note", text: `Couldn't resume: ${e?.message ?? e}` };
+      // Not started for sure: the claim goes. Else it stays a while, and keeps a second click from starting another.
+      if (e instanceof MaybeStarted) this.bar = { kind: "note", text: `The agent may have started: ${e.message}. Look for its tab before you resume it again.` };
+      else {
+        cant(e?.message ?? e);
+        await this.store.change((b) => { for (const t of b.tasks) for (const a of t.agents) if (a.resuming === token) delete a.resuming; }, { auto: true });
+      }
     }
     cx.notify();
+  }
+
+  // Why a row's conversation can't be resumed now, as it runs or may run, or null. Whatever the label says: an
+  // agent without one, or on another card, runs all the same.
+  running(row) {
+    const terms = new Map(src.terminals().map((x) => [x.address, x]));
+    for (const t of this.board.tasks) for (const r of t.agents) {
+      if (r.session !== row.session) continue;
+      const term = terms.get(r.address);
+      if (claimed(r)) return `${r.address} is being resumed already`;
+      if (itsOwn(r, term) && term.report?.app) return `${r.address} still runs`;
+      if (isStarting(r, term)) return `${r.address} was started a moment ago`;
+    }
+    for (const term of terms.values()) if (term.state === "live" && this.sessionOf(term)?.session === row.session) return `the conversation already runs in ${term.address}`;
+    return null;
   }
 
   // Takes an agent row off a task. The terminal's label is cleared only while it still points at this task:
   // a stale row (the agent moved on to another task since) must not pull it off that one.
   unlist(taskId, address, cx) {
-    if ((this.terms?.get(address)?.labels?.["corral.task"] ?? taskId) === taskId) this.label(address, null);
-    this.change((b) => { const tk = b.tasks.find((x) => x.id === taskId); if (tk) tk.agents = tk.agents.filter((r) => r.address !== address); }, cx);
+    const ours = (this.terms?.get(address)?.labels?.["corral.task"] ?? taskId) === taskId;
+    if (ours) this.label(address, null);
+    // Off for good: an old row of it on another card would pull it there at the next check.
+    this.change((b) => { for (const tk of b.tasks) if (ours || tk.id === taskId) tk.agents = tk.agents.filter((r) => r.address !== address); }, cx, ours ? { addrs: [address] } : {});
   }
 
-  // One agent row's live facts: "live" with its agent, "ended", or "unknown" (its machine is away).
+  // One agent row's live facts: "live" with its agent, "starting", "ended", or "unknown" (its machine is away).
   rowState(task, row, terms, ags) {
     const term = terms.get(row.address);
     const m = machineOf(row.address);
+    if (claimed(row)) return { state: "starting" };
     if (!term) {
       const away = m && machines().find((x) => x.name === m)?.layout !== "ready";
       return { state: away ? "unknown" : "ended" };
@@ -572,6 +746,7 @@ export default class Board extends View {
     const lb = term.labels?.["corral.task"];
     // Live but on another task now (this row came back with an older copy of the task, say): not resumable.
     if (term.state === "live" && lb && lb !== task.id && this.task(lb)) return { state: "ended", elsewhere: true };
+    if (isStarting(row, term)) return { state: "starting" };
     if (term.state !== "live" || lb !== task.id) return { state: "ended" };
     const a = ags.get(row.address);
     return a ? { state: "live", agent: a, term } : { state: "ended" };
@@ -642,9 +817,11 @@ export default class Board extends View {
   // Puts a task in a column before the item now at `index` among that column's tasks.
   place(b, taskId, col, index) {
     const from = b.tasks.findIndex((t) => t.id === taskId);
+    if (from < 0) return; // gone meanwhile
     const [task] = b.tasks.splice(from, 1);
     task.column = col;
     task.updated = Date.now();
+    delete task.by; // you moved it: the card no longer says who did before
     const inCol = b.tasks.filter((t) => t.column === col);
     const before = inCol[index];
     if (before) b.tasks.splice(b.tasks.indexOf(before), 0, task);
@@ -665,8 +842,8 @@ export default class Board extends View {
     if (!id) return;
     const n = (this.reordering?.n ?? 0) + 1;
     this.reordering = { col: col.id, id, i, n };
-    cx.spawn(async (cx) => {
-      await this.store.change((b) => this.placeNear(b, id, col.id, before, after));
+    this.work(cx, async (cx) => {
+      await this.save((b) => this.placeNear(b, id, col.id, before, after));
       if (this.reordering?.n === n) this.reordering = null;
       cx.notify();
     });
@@ -681,6 +858,7 @@ export default class Board extends View {
     const [task] = b.tasks.splice(from, 1);
     task.column = col;
     task.updated = Date.now();
+    delete task.by;
     const at = (id) => (id ? b.tasks.findIndex((t) => t.id === id && t.column === col) : -1);
     let k = at(before);
     if (k < 0 && at(after) >= 0) k = at(after) + 1;
@@ -704,7 +882,14 @@ export default class Board extends View {
   }
 
   // A label value of "" removes the label.
-  label(address, taskId) { if (DEMO) return; hc(["label", address, `corral.task=${taskId ?? ""}`]).catch(() => {}); }
+  // One after another: two calls at once for one agent could land the wrong way round.
+  label(address, taskId) {
+    if (DEMO) return Promise.resolve();
+    this.sent.set(address, { id: taskId || null, at: Date.now() });
+    this.working++;
+    this.labelTail = this.labelTail.then(() => hc(["label", address, `corral.task=${taskId ?? ""}`])).catch(() => {}).finally(() => { this.working--; });
+    return this.labelTail;
+  }
 
   drop(cx) {
     const { press, over } = this;
@@ -739,20 +924,19 @@ export default class Board extends View {
         const row = take(b);
         const tk = b.tasks.find((t) => t.id === over.task);
         if (tk) { tk.agents = tk.agents.filter((r) => r.address !== press.id); tk.agents.push(row); }
-      }, cx);
+      }, cx, { addrs: [press.id] });
       const tk = this.task(over.task);
       if (tk) this.follow = { id: tk.id, c: colAt(tk.column) };
     } else if (over.col === INBOX) {
       if (!from) return;
-      this.label(press.id, null);
-      this.change(unhook, cx);
+      this.unlist(from, press.id, cx);
     } else if (over.col && a) {
       const id = newId("t");
       this.label(a.address, id);
       const items = (this.cols ?? [])[colAt(over.col)]?.items ?? [];
       const before = items[over.index]?.id ?? null;
       const after = before ? null : items.at(-1)?.id ?? null;
-      this.change((b) => { const row = take(b); const tk = this.newTask(b, over.col, agentName(a), a); tk.id = id; tk.agents = [row]; this.placeNear(b, id, over.col, before, after); }, cx);
+      this.change((b) => { const row = take(b); const tk = this.newTask(b, over.col, agentName(a), a); tk.id = id; tk.agents = [row]; this.placeNear(b, id, over.col, before, after); }, cx, { addrs: [a.address] });
       this.follow = { id, c: colAt(over.col) };
     }
   }
@@ -778,28 +962,86 @@ export default class Board extends View {
     L.busy = true; L.error = null; cx.notify();
     try {
       if (L.worktree) args.folder = await this.makeWorktree(space, L.branch.value().trim());
-      const r = await exec("herdr-app", ["do", "tab.new", JSON.stringify(args)]);
-      const out = JSON.parse(r.stdout || "{}");
-      if (r.code !== 0 || !out.terminal) throw new Error(out.error ?? (r.stderr || "no terminal"));
-      await hc(["label", out.terminal, `corral.task=${task.id}`]);
-      await this.store.change((b) => {
+      const terminal = await openTab(args);
+      await hc(["label", terminal, `corral.task=${task.id}`]);
+      await this.save((b) => {
         const t = b.tasks.find((x) => x.id === task.id);
         if (!t) return; // archived meanwhile: the agent waits in the Inbox
         t.space = space.id;
-        t.agents.push({ address: out.terminal, app: null, name, space: space.id, started: Date.now() });
+        t.agents = t.agents.filter((r) => r.address !== terminal); // that check may have been first
+        t.agents.push({ address: terminal, app: null, name, space: space.id, started: Date.now() });
         if (L.agent === CUSTOM) b.prefs = { ...b.prefs, customCommand: L.custom.value().trim() };
-      });
+      }, { fresh: terminal, say: started });
       L.busy = false;
       this.open = null;
       this.press = this.drag = this.over = this.outside = null;
-      run("pane.focus", { terminal: out.terminal });
-      if (props()?.overlay) closeOverlay(props().overlay);
+      run("pane.focus", { terminal });
+      if (props()?.overlay) this.closePopup();
       else flip("main", false);
     } catch (e) {
       L.busy = false;
-      L.error = String(e?.message ?? e);
+      L.maybe = e instanceof MaybeStarted;
+      L.error = L.maybe ? `The agent may have started: ${e.message}. Look for its tab before you launch again.` : String(e?.message ?? e);
     }
     cx.notify();
+  }
+
+  // Launches from the form. After a launch that may have worked, only on a y: Enter comes too easily.
+  goLaunch(task, cx) {
+    const L = this.launch;
+    if (!L || L.busy) return;
+    if (!L.maybe) { cx.spawn((cx) => this.doLaunch(task, cx)); return; }
+    this.ask("The agent may have started already. Launch another one?", (cx) => { if (this.launch === L) { L.maybe = false; this.goLaunch(task, cx); } }, { strict: true });
+    this.focus.focus(); // for the answer
+  }
+
+  // The launch form's first message starts with where to find the card, when the corral command is installed
+  // (asked until it is) and the space is on this computer (another has no board). It is text like any other: what
+  // the person changed, typed or cleared is theirs, and isn't touched again. By id, not `me`: the terminal gets
+  // its label only once it runs.
+  prefill(cx) {
+    const L = this.launch;
+    const task = this.open;
+    const fill = (cx) => {
+      if (this.launch !== L || L.msg.value() !== L.pre) return;
+      const here = this.corral && !src.spaces().find((s) => s.id === L.space)?.machine;
+      const text = here ? `Read your card first: \`corral show ${task}\` (manual: \`corral --skill\`). If no task follows, only tell me where it stands.\n` : "";
+      if (text === L.pre) return;
+      L.pre = text;
+      L.msg.set_value(text);
+      this.toEnd(L.msg, text, () => this.launch === L && L.msg.value() === text);
+      cx.notify();
+    };
+    fill(cx);
+    if (this.corral || DEMO) return;
+    // In a task of its own: an event's cx is stale once its handler returned.
+    cx.spawn(async (cx) => {
+      this.corral = await exec("sh", ["-c", "command -v corral"]).then((r) => r.code === 0, () => false);
+      fill(cx);
+    });
+  }
+
+  // Another space for the launch form: its machine may have other agents, and no board.
+  setSpace(id, cx) {
+    this.launch.space = id;
+    this.launch.agent = null;
+    this.loadAgents(id, cx);
+    this.prefill(cx);
+  }
+
+  // Keeps a link an agent mentioned on the card, or takes a card's link off it.
+  setLink(taskId, url, on, cx) {
+    const u = tidyUrl(url);
+    this.change((b) => {
+      const tk = b.tasks.find((x) => x.id === taskId);
+      if (!tk) return;
+      const old = Array.isArray(tk.links) ? tk.links : [];
+      const same = (x) => typeof x === "string" && linkKey(x) === linkKey(url);
+      if (on && (!u || old.some(same))) return;
+      const links = on ? [...old, u] : old.filter((x) => !same(x));
+      if (links.length) tk.links = links;
+      else delete tk.links;
+    }, cx);
   }
 
   // A git worktree to launch in, where Herdr's worktree mod keeps them (~/.herdr/worktrees/<repo>/<branch>),
@@ -841,12 +1083,13 @@ export default class Board extends View {
     if (mode === "info") {
       this.notes = this.input("Notes", task.notes ?? "", null, true);
       this.notes.set_auto_grow(2, 10);
-      this.notes.on("blur", (_e, cx) => { const v = this.notes.value(); if (v !== (this.task(task.id)?.notes ?? "")) this.change((b) => { const tk = b.tasks.find((t) => t.id === task.id); if (tk) tk.notes = v; }, cx); });
+      let base = task.notes ?? "";
+      this.notes.on("blur", (_e, cx) => { const v = this.notes.value(); if (v !== base) { const from = base; base = v; this.change((b) => { const tk = b.tasks.find((t) => t.id === task.id); if (tk) tk.notes = mergeNotes(from, v, tk.notes ?? ""); }, cx); } });
       return;
     }
     const space = task.space ?? src.spaces().find((s) => s.active)?.id ?? src.spaces()[0]?.id;
     this.launch = {
-      space, agent: null, busy: false, error: null,
+      space, agent: null, busy: false, error: null, pre: "",
       msg: this.input("First message (optional)", "", null, true),
       custom: this.input("Command, e.g. pi --model x", this.board.prefs?.customCommand ?? "", null),
       worktree: false,
@@ -857,6 +1100,7 @@ export default class Board extends View {
     this.launch.msg.on("submit", (e, cx) => this.submitted(this.launch.msg, e, () => this.commit(cx), cx));
     this.focusBox(this.launch.msg);
     this.loadAgents(space, cx);
+    this.prefill(cx);
   }
 
   loadAgents(spaceId, cx) {
@@ -876,14 +1120,19 @@ export default class Board extends View {
     // The release happens in another view: forget the press, or coming back starts a drag.
     this.press = this.drag = this.over = this.outside = null;
     run("pane.focus", { pane: a.pane });
-    if (props()?.overlay) closeOverlay(props().overlay);
+    if (props()?.overlay) this.closePopup();
     else flip("main", false);
   }
 
   // Each box finishes only itself: opening another one (which replaces this.rename) still saves this one.
   startRename(kind, id, value, fresh = false) {
+    const key = kind === "new" ? "new" : fresh ? "newcolumn" : `${kind}:${id}`;
+    // A name that couldn't be saved last time is still there.
+    const kept = this.names.get(key)?.shift();
+    if (!this.names.get(key)?.length) this.names.delete(key);
+    value = kept ?? value;
     const s = this.input("Name", value, null);
-    const r = { kind, id, state: s, fresh };
+    const r = { kind, id, state: s, fresh, key };
     s.on("submit", (_e, cx) => this.finishRename(cx, r));
     s.on("blur", (_e, cx) => this.finishRename(cx, r));
     this.rename = r;
@@ -901,6 +1150,14 @@ export default class Board extends View {
     this.focus.focus();
   }
 
+  // What a box does when its text can't be saved: kept for the next box of its kind.
+  keepName(r, v) {
+    return {
+      failed: () => { this.names.set(r.key, [...(this.names.get(r.key) ?? []), v]); },
+      say: (why) => (r.kind === "new" ? `Couldn't add the task: ${why}. Add one again (n): what you typed is kept.` : `Couldn't save the name: ${why}. Edit it again: what you typed is kept.`),
+    };
+  }
+
   finishRename(cx, r = this.rename) {
     if (!r || r.done) return;
     r.done = true;
@@ -916,18 +1173,18 @@ export default class Board extends View {
       const id = newId("t");
       // Under a space filter it belongs to that space, so the filter keeps showing it.
       const sp = this.spaceFilter;
-      this.change((b) => { const tk = this.newTask(b, r.id, v); tk.id = id; if (sp) tk.space = sp; this.place(b, id, r.id, 0); }, cx);
+      this.change((b) => { const tk = this.newTask(b, r.id, v); tk.id = id; if (sp) tk.space = sp; this.place(b, id, r.id, 0); }, cx, this.keepName(r, v));
       const c = (this.cols ?? []).findIndex((x) => x.id === r.id);
       if (c >= 0) { this.follow = { id, c }; this.sel = { c, i: 0 }; }
     }
-    if (r.kind === "task") this.change((b) => { const tk = b.tasks.find((t) => t.id === r.id); if (tk) tk.title = v; }, cx);
-    if (r.kind === "column") this.change((b) => { const c = b.columns.find((x) => x.id === r.id); if (c) c.name = v; }, cx);
+    if (r.kind === "task") this.change((b) => { const tk = b.tasks.find((t) => t.id === r.id); if (tk) tk.title = v; }, cx, this.keepName(r, v));
+    if (r.kind === "column") this.change((b) => { const c = b.columns.find((x) => x.id === r.id); if (c) c.name = v; }, cx, this.keepName(r, v));
     if (r.kind === "inbox") {
       const a = src.agents().find((x) => x.address === r.id);
       if (!a) return;
       const id = newId("t");
       this.label(a.address, id);
-      this.change((b) => { if (b.columns[0]) this.newTask(b, b.columns[0].id, v, a).id = id; }, cx);
+      this.change((b) => { if (b.columns[0]) this.newTask(b, b.columns[0].id, v, a).id = id; }, cx, { addrs: [a.address], ...this.keepName(r, v) });
       // Selected in its column, so a, i and L act on it at once.
       if ((this.cols ?? []).length > 1) { this.follow = { id, c: 1 }; this.sel = { c: 1, i: Infinity }; }
     }
@@ -952,7 +1209,10 @@ export default class Board extends View {
     if (action === "delete") {
       if (b.columns.length <= 1) { this.bar = { kind: "note", text: "The board keeps at least one column." }; return; }
       if (b.tasks.some((t) => t.column === col)) { this.bar = { kind: "note", text: `Move its tasks first${this.filter || this.spaceFilter ? " (a filter may hide some)" : ""}.` }; return; }
-      return this.change((b) => { b.columns.splice(i, 1); }, cx);
+      // Checked again on the board being saved: an agent may have moved a task here since.
+      return this.change((b) => {
+        if (b.columns.length > 1 && !b.tasks.some((t) => t.column === col)) b.columns = b.columns.filter((c) => c.id !== col);
+      }, cx);
     }
     if (action === "left" || action === "right") {
       const j = action === "left" ? i - 1 : i + 1;
@@ -962,7 +1222,18 @@ export default class Board extends View {
     }
     if (action === "add" || action === "before") {
       const id = newId("c");
-      this.change((b) => { b.columns.splice(action === "add" ? i + 1 : i, 0, { id, name: "New column" }); }, cx);
+      this.change((b) => { b.columns.splice(action === "add" ? i + 1 : i, 0, { id, name: "New column" }); }, cx, {
+        // No column to name: its box goes too, and the name typed so far is kept.
+        failed: () => {
+          const r = this.rename;
+          if (r?.id !== id) return;
+          r.done = true;
+          this.rename = null;
+          const v = r.state.value().trim();
+          if (v) this.keepName(r, v).failed();
+          this.refocus(r.state);
+        },
+      });
       this.startRename("column", id, "", true);
     }
   }
@@ -976,7 +1247,7 @@ export default class Board extends View {
   // Enter in notes or the first message: save the note, or launch from the open launch form.
   commit(cx) {
     if (this.notesEdit) this.saveNotes(cx);
-    else if (this.launch && this.open && !this.launch.busy) { const tk = this.task(this.open); if (tk) cx.spawn((cx) => this.doLaunch(tk, cx)); }
+    else if (this.launch && this.open) { const tk = this.task(this.open); if (tk) this.goLaunch(tk, cx); }
     cx.notify();
   }
 
@@ -996,11 +1267,11 @@ export default class Board extends View {
         // Esc on notes: unchanged closes; changed asks before discarding (a long note mustn't be lost to a
         // stray key). Esc cancels a rename.
         const ed = this.notesEdit;
-        if (ed && ed.state.value().trim() === ed.before.trim()) this.cancelNotes(ed.id, ed.before, cx);
+        if (ed && ed.state.value().trim() === ed.before.trim()) this.cancelNotes(ed, cx);
         else if (ed) {
           ed.asking = true; // the field loses the keyboard now; that blur must not save
           this.focus.focus();
-          this.ask("Discard your changes to the note?", (cx) => this.cancelNotes(ed.id, ed.before, cx), {
+          this.ask("Discard your changes to the note?", (cx) => this.cancelNotes(ed, cx), {
             no: () => { ed.asking = false; this.focusBox(ed.state); },
           });
         } else this.cancelRename(cx);
@@ -1028,14 +1299,14 @@ export default class Board extends View {
         const a = item.agent;
         const id = newId("t");
         this.label(a.address, id);
-        this.change((b) => { this.newTask(b, cols[j].id, agentName(a), a).id = id; this.place(b, id, cols[j].id, Infinity); }, cx);
+        this.change((b) => { this.newTask(b, cols[j].id, agentName(a), a).id = id; this.place(b, id, cols[j].id, Infinity); }, cx, { addrs: [a.address] });
         this.follow = { id, c: j };
       } else return;
       this.sel = { c: j, i: Infinity };
     };
     const moveCol = (d) => sendTo((pending ? this.follow.c : this.sel.c) + d);
     if (this.bar?.kind === "confirm") {
-      if (k === "y" || k === "enter") {
+      if (k === "y" || (k === "enter" && !this.bar.strict)) {
         if (this.bar.neverOn) this.change((bd) => { bd.prefs = { ...bd.prefs, confirmDone: false }; }, cx);
         this.bar.yes(cx); this.bar = null;
       }
@@ -1057,6 +1328,25 @@ export default class Board extends View {
       if (n >= 1 && n < cols.length) sendTo(n);
       this.bar = null; cx.notify(); return;
     }
+    // The card's links by number (p): a digit opens one, or takes it off after x.
+    if (this.bar?.kind === "links") {
+      const b = this.bar;
+      const u = taskLinks(this.task(b.task))[parseInt(k, 10) - 1];
+      if (k === "x" || k === "d") { b.off = !b.off; cx.notify(); return; }
+      this.bar = null;
+      if (u && parseInt(k, 10) <= 9) { if (b.off) this.setLink(b.task, u, false, cx); else openUrl(u); }
+      cx.notify(); return;
+    }
+    // A picked agent's links (p): a digit keeps that one on the card, or takes it off again.
+    if (this.bar?.kind === "keep") {
+      const b = this.bar;
+      this.bar = null;
+      const tk = this.task(b.task);
+      const row = tk?.agents.find((r) => r.address === b.address);
+      const l = row && parseInt(k, 10) <= 9 ? rowLinks(row, true)[parseInt(k, 10) - 1] : null;
+      if (l) this.setLink(b.task, l.u, !taskLinks(tk).some((x) => linkKey(x) === linkKey(l.u)), cx);
+      cx.notify(); return;
+    }
     // The open launch form: s / p open the space / agent picker (j k, enter picks, esc closes it), w toggles
     // a new worktree, i (or tab) goes back to the message, enter launches. Other keys work as usual.
     if (this.launch && this.open) {
@@ -1074,7 +1364,7 @@ export default class Board extends View {
       const hit = { s: () => openPicker(`psp-${this.open}`), p: () => openPicker(`pag-${this.open}`),
         w: () => { L.worktree = !L.worktree; if (L.worktree) this.focusBox(L.branch); },
         i: () => this.focusBox(L.msg),
-        enter: () => { if (tk && !L.busy) cx.spawn((cx) => this.doLaunch(tk, cx)); } }[k];
+        enter: () => { if (tk) this.goLaunch(tk, cx); } }[k];
       if (hit) { hit(); cx.notify(); return; }
     }
     // Adding an Inbox agent to a task (t): the usual keys move to a task, enter adds it there, esc cancels.
@@ -1086,7 +1376,7 @@ export default class Board extends View {
         const a = src.agents().find((x) => x.address === at.address);
         if (task && a) {
           this.label(a.address, task.id);
-          this.change((b) => { const tk = b.tasks.find((x) => x.id === task.id); if (tk && !tk.agents.some((r) => r.address === a.address)) tk.agents.push(this.rowFrom(a)); }, cx);
+          this.change((b) => { const tk = b.tasks.find((x) => x.id === task.id); if (tk && !tk.agents.some((r) => r.address === a.address)) tk.agents.push(this.rowFrom(a)); }, cx, { addrs: [a.address] });
         }
         cx.notify(); return;
       }
@@ -1103,6 +1393,7 @@ export default class Board extends View {
       // 1–9: open that link of the picked agent (numbered newest first).
       const n = parseInt(k, 10);
       if (n >= 1 && n <= 9 && x) { const l = rowLinks(x.r, true)[n - 1]; if (l) openUrl(l.u); cx.notify(); return; }
+      if (k === "p" && x) { if (linksOf(x.r).length) this.bar = { kind: "keep", task: task.id, address: x.r.address }; cx.notify(); return; }
       // d or x: this agent leaves the task (back to the Inbox; its terminal keeps running). Never the task.
       if ((k === "x" || k === "d") && x) {
         this.unlist(task.id, x.r.address, cx);
@@ -1117,6 +1408,7 @@ export default class Board extends View {
     }
     const helpWasOpen = this.bar?.kind === "help";
     this.bar = null;
+    this.alert = null;
     // Moving the selection yourself stops it following a moved task.
     if (NAV.includes(k)) this.follow = null;
     switch (k) {
@@ -1133,6 +1425,7 @@ export default class Board extends View {
         if (task && !pending && col.id !== INBOX && this.sel.i > 0) { const ids = this.order(col); this.reorder(col, ids[this.sel.i], ids[this.sel.i - 1], null, this.sel.i - 1, cx); this.sel.i--; } break;
       case "J": case "shift-j": case "shift-down":
         if (task && !pending && col.id !== INBOX && this.sel.i < col.items.length - 1) { const ids = this.order(col); this.reorder(col, ids[this.sel.i], null, ids[this.sel.i + 1], this.sel.i + 1, cx); this.sel.i++; } break;
+      case "p": if (task) this.bar = taskLinks(task).length ? { kind: "links", task: task.id } : { kind: "note", text: "No links on this card yet: pick an agent (enter), then p keeps one of its links here." }; break;
       case "m": if (task || item?.kind === "inbox") this.bar = { kind: "move" }; break;
       case "space": {
         if (!task) break;
@@ -1282,6 +1575,7 @@ export default class Board extends View {
       .child(v_flex().flex_none().gap(2).items_end()
         .child(h_flex().h(16).items_center()
           .when(live, (el) => el.child(this.status(t, a.status, this.cache.info(st.term)?.waitingFor) ?? div()))
+          .when(st.state === "starting", (el) => el.child(div().text_size(10.5).text_color(t.dim).child("starting…")))
           .when(st.state === "unknown", (el) => el.child(div().text_size(10.5).text_color(t.dim).child("away")))
           .when(st.state === "ended", (el) => el.child(div().text_size(10.5).text_color(resumable ? t.muted : t.dim).child(resumable ? "↻ resume" : st.elsewhere ? "on another task" : "ended"))))
         .when(live, (el) => el.child(this.cacheBadge(t, st.term, now) ?? div())))
@@ -1292,7 +1586,36 @@ export default class Board extends View {
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .on_click((_e, cx) => { cx.stop_propagation(); here(); this.unlist(taskId, row.address, cx); })
           .child("×"))))
-      .when(!!row.links?.length, (el) => el.child(this.linksBlock(t, row, picked, now, pick)));
+      .when(!!row.links?.length, (el) => el.child(this.linksBlock(t, row, picked, now, pick, taskId, here)));
+  }
+
+  // One link as a chip; a click opens it. A GitHub PR with a known state takes its state's color, any other link
+  // the accent; an old link fades.
+  linkChip(t, id, url, label, fresh = true) {
+    const st = this.gh.of(url);
+    const c = st ? PR_COLOR[st] ?? t.muted : t.accent;
+    return div().id(id).min_w(0).px(5).h(16).rounded(4).flex().items_center()
+      .text_size(10.5).font_semibold().text_color(c)
+      .bg(alpha(c, "1a")).when(!fresh, (el) => el.opacity(0.5))
+      .cursor_pointer().hover((s) => s.bg(alpha(c, "33")))
+      .tooltip(st ? `${st} · ${url}` : url)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => { cx.stop_propagation(); openUrl(url); })
+      .child(div().truncate().child(label));
+  }
+
+  // The card's own links, under its title. While the pointer is on the card each has a × that takes it off.
+  cardLinksRow(t, task, links, hovered, here) {
+    const numbered = this.bar?.kind === "links" && this.bar.task === task.id;
+    return h_flex().flex_wrap().gap(4).items_center().min_w(0).children(links.map((u, i) => h_flex().max_w_full().min_w(0).gap(1).items_center()
+      .when(numbered && i < 9, (el) => el.child(this.kbd(t, String(i + 1))))
+      .child(this.linkChip(t, `cl-${task.id}-${i}`, u, linkLabel(u)))
+      // Always there (keeps the width).
+      .child(div().id(`clx-${task.id}-${i}`).flex_none().px(2).text_size(10.5).text_color(t.dim).cursor_pointer().when(!hovered, (el) => el.opacity(0))
+        .hover((s) => s.text_color(t.foreground)).tooltip("Take this link off the card")
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => { cx.stop_propagation(); here(); this.setLink(task.id, u, false, cx); cx.notify(); })
+        .child("×"))));
   }
 
   // The links an agent printed (PRs, Jira issues), across the row under its name, from the name's left edge.
@@ -1300,26 +1623,15 @@ export default class Board extends View {
   // under its repository's name, each a numbered line ("1  #412  3h ago"; 1–9 opens it); a link last mentioned an
   // hour or more before the agent's latest is dimmed. A chip's tooltip is its whole link. For the mouse, a dim
   // "+N" / "⋯" chip after the unpicked links picks the row (all links), and "less" under the picked ones unpicks it.
-  linksBlock(t, row, picked, now, pick) {
+  linksBlock(t, row, picked, now, pick, taskId, here) {
     const more = (id, label, tip, click) => div().id(`${id}-${row.address}`).px(5).h(16).rounded(4).flex().items_center()
       .text_size(10.5).text_color(t.dim).cursor_pointer().hover((s) => s.bg(alpha(t.foreground, "1a")).text_color(t.foreground))
       .tooltip(tip)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click((_e, cx) => { cx.stop_propagation(); click(); cx.notify(); })
+      .on_click((_e, cx) => { cx.stop_propagation(); click(cx); cx.notify(); })
       .child(label);
-    // A GitHub PR with a known state takes its state's color, any other link the accent; an old link fades.
-    const chip = (l, label, i, fresh) => {
-      const st = this.gh.of(l.u);
-      const c = st ? PR_COLOR[st] ?? t.muted : t.accent;
-      return div().id(`pr-${row.address}-${i}`).min_w(0).px(5).h(16).rounded(4).flex().items_center()
-        .text_size(10.5).font_semibold().text_color(c)
-        .bg(alpha(c, "1a")).when(!fresh, (el) => el.opacity(0.5))
-        .cursor_pointer().hover((s) => s.bg(alpha(c, "33")))
-        .tooltip(st ? `${st} · ${l.u}` : l.u)
-        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .on_click((_e, cx) => { cx.stop_propagation(); openUrl(l.u); })
-        .child(div().truncate().child(label));
-    };
+    const chip = (l, label, i, fresh) => this.linkChip(t, `pr-${row.address}-${i}`, l.u, label, fresh);
+    const kept = new Set(taskLinks(this.task(taskId)).map(linkKey));
     if (!picked) {
       const shown = rowLinks(row, false);
       const hidden = linksOf(row).length - shown.length;
@@ -1343,7 +1655,9 @@ export default class Board extends View {
         return h_flex().gap(6).items_center().min_w(0).when(i >= 9, (el) => el.opacity(0.6))
           .child(div().w(8).flex_none().child(this.kbd(t, i < 9 ? String(i + 1) : "")))
           .child(chip(l, shortLabel(l.u), i, !l.at || latest - l.at < 3600000))
-          .when(!!l.at, (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(`${ago(l.at, now)} ago`)));
+          .when(!!l.at, (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(`${ago(l.at, now)} ago`)))
+          .child(more(`keep-${i}`, kept.has(linkKey(l.u)) ? "on card" : "keep", kept.has(linkKey(l.u)) ? "Take it off the card (p)" : "Keep it on the card (p)",
+            (cx) => { here(); this.setLink(taskId, l.u, !kept.has(linkKey(l.u)), cx); }));
       })))))
       .child(h_flex().pl(10).child(more("prs-less", "less", "Back to the newest of each repository", () => { this.pickAgent = null; })));
   }
@@ -1582,14 +1896,19 @@ export default class Board extends View {
   }
 
   startNotes(task) {
-    const s = this.input("Notes", task.notes ?? "", null, true);
+    // Text that couldn't be saved last time is still there.
+    const kept = this.unsaved.get(task.id);
+    this.unsaved.delete(task.id);
+    const value = kept?.text ?? task.notes ?? "";
+    const s = this.input("Notes", value, null, true);
     s.set_auto_grow(2, 12);
-    const ed = { id: task.id, state: s, before: task.notes ?? "" };
+    // before: the notes this text started from, to tell what an agent added while the box was open.
+    const ed = { id: task.id, state: s, before: kept?.before ?? task.notes ?? "" };
     s.on("blur", (_e, cx) => this.saveNotes(cx, ed));
     s.on("submit", (e, cx) => this.submitted(s, e, () => this.saveNotes(cx, ed), cx));
     this.notesEdit = ed;
     this.focusBox(s);
-    this.toEnd(s, task.notes ?? "", () => this.notesEdit === ed);
+    this.toEnd(s, value, () => this.notesEdit === ed);
   }
 
   // Saves the open notes editor (Save, or clicking away). Esc clears notesEdit first, so nothing is saved.
@@ -1598,17 +1917,25 @@ export default class Board extends View {
     ed.done = true;
     if (this.notesEdit === ed) this.notesEdit = null;
     const v = ed.state.value().trim();
-    if (v !== (this.task(ed.id)?.notes ?? "")) this.change((b) => { const tk = b.tasks.find((t) => t.id === ed.id); if (tk) tk.notes = v; }, cx);
+    if (v !== ed.before.trim()) {
+      ed.saved = v;
+      // An agent may have added to the notes since the box opened: both stay.
+      this.change((b) => { const tk = b.tasks.find((t) => t.id === ed.id); if (tk) tk.notes = mergeNotes(ed.before, v, tk.notes ?? ""); }, cx, {
+        failed: () => { ed.saved = null; if (!ed.cancelled) this.unsaved.set(ed.id, { text: v, before: ed.before }); },
+        say: (why) => `Couldn't save the note: ${why}. ${ed.cancelled ? "It is as it was." : "Open it again: your text is kept."}`,
+      });
+    }
     this.refocus(ed.state);
     cx.notify();
   }
 
-  // Cancel: back to the notes as they were. Clicking the button may already have saved (the field lost
-  // the keyboard first), so this restores rather than just discards.
-  cancelNotes(id, before, cx) {
-    if (this.notesEdit) this.notesEdit.done = true;
-    this.notesEdit = null;
-    if ((this.task(id)?.notes ?? "") !== before) this.change((b) => { const tk = b.tasks.find((t) => t.id === id); if (tk) tk.notes = before; }, cx);
+  // Cancel: back to the notes as they were. Nothing to write, unless clicking the button saved them already
+  // (the field lost the keyboard first): then the person's text goes back, and an agent's addition stays.
+  cancelNotes(ed, cx) {
+    if (!ed) return;
+    ed.done = ed.cancelled = true;
+    if (this.notesEdit === ed) this.notesEdit = null;
+    if (ed.saved != null) this.change((b) => { const tk = b.tasks.find((t) => t.id === ed.id); if (tk && ed.saved != null) tk.notes = mergeNotes(ed.saved, ed.before, tk.notes ?? ""); }, cx);
     this.focus.focus();
   }
 
@@ -1671,6 +1998,9 @@ export default class Board extends View {
     const picked = selected && this.pickAgent != null ? shownRows[this.pickAgent]?.r.address : null;
     const pencil = (id, tip, click, key) => this.iconButton(t, id, "square-pen", tip, click, key, hints).when(!buttons, (el) => el.opacity(0));
     const menuOpen = this.cardMenu === task.id;
+    const by = byLine(task.by, now);
+    const links = taskLinks(task);
+    const ed = this.notesEdit;
     return base.when(attachHere, (el) => el.border_color(t.accent).bg(t.selected))
       .child(this.rename?.kind === "task" && this.rename.id === task.id
         ? this.field(t, this.rename.state)
@@ -1688,13 +2018,14 @@ export default class Board extends View {
         ["Archive  (x)", (cx) => this.shelve(task, cx)],
         ["Delete  (d)", () => this.ask(`Delete "${task.title}"?`, (cx) => this.shelve(task, cx, true)), true],
       ], () => { this.cardMenu = null; })))
+      .when(links.length > 0, (el) => el.child(this.cardLinksRow(t, task, links, hovered, here)))
       // Notes: a faint box that is always there; a click edits it in place.
       .child(this.notesEdit?.id === task.id
         ? v_flex().gap(4).on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .child(Textarea.new(this.notesEdit.state).px(8).py(6).rounded(6).border(1).border_color(t.accent).bg(t.background).text_color(t.foreground).text_size(12))
           .child(h_flex().gap(8).items_center()
             .child(div().flex_1().text_size(10.5).text_color(t.dim).child("⇧↵ new line"))
-            .child(this.chip(t, `ncancel-${task.id}`, "Cancel", false, (cx) => this.cancelNotes(task.id, this.notesEdit?.before ?? "", cx)))
+            .child(this.chip(t, `ncancel-${task.id}`, "Cancel", false, (cx) => this.cancelNotes(ed, cx)))
             .child(this.chip(t, `nsave-${task.id}`, "Save  ↵", true, (cx) => this.saveNotes(cx))))
         : div().id(`notes-${task.id}`).px(8).py(5).rounded(6).border(1).border_color(hovered ? t.border : alpha(t.border, "00")).bg(alpha(t.background, "80"))
           .text_size(12).text_color(task.notes ? t.muted : t.dim).cursor_pointer()
@@ -1704,6 +2035,8 @@ export default class Board extends View {
           .child(h_flex().gap(6).items_start()
             .child(div().flex_1().min_w(0).child(task.notes || "Add notes…"))
             .child(this.kbd(t, "i", hints))))
+      // What an agent last did to this card itself (its agents' own rows say what they are up to).
+      .when(!!by, (el) => el.child(div().px(8).text_size(10.5).text_color(t.dim).child(by)))
       .when(shownRows.length > 0, (el) => el.child(v_flex().gap(4).children(shownRows.map((x, n) => this.agentRow(t, x.r, x.st, now, hovered, task.id, x.r.address === picked, n < 9 ? String(n + 1) : "", picked === x.r.address, hints && !picked, here, () => { this.focus.focus(); here(); this.pickAgent = n; })))))
       .when(launching, (el) => el.child(this.details(t, task)));
   }
@@ -1786,7 +2119,7 @@ export default class Board extends View {
       .when(!!L, (el) => el
         .child(label("Launch an agent"))
         // One control per row, its key hint in a fixed gutter on the left, so every control starts at the same edge.
-        .child(hinted("s", 23, v_flex().gap(3).child(label("Space")).child(this.picker(t, `psp-${task.id}`, spaceOpts.find((o) => o.key === L.space), spaceOpts, (o, cx) => { L.space = o.key; L.agent = null; this.loadAgents(o.key, cx); }))))
+        .child(hinted("s", 23, v_flex().gap(3).child(label("Space")).child(this.picker(t, `psp-${task.id}`, spaceOpts.find((o) => o.key === L.space), spaceOpts, (o, cx) => this.setSpace(o.key, cx)))))
         .child(hinted("p", 23, v_flex().gap(3).child(label("Agent")).child(this.picker(t, `pag-${task.id}`, agentOpts.find((o) => o.key === L.agent), agentOpts, (o) => { L.agent = o.key; }))))
         .when(L.agent === CUSTOM, (el) => el.child(hinted("", 0, Input.new(L.custom).h(26).px(8).items_center().rounded(6).border(1).border_color(t.input).bg(t.background).text_color(t.foreground).text_size(12))))
         .child(hinted("i", 7, box(L.msg)))
@@ -1795,9 +2128,9 @@ export default class Board extends View {
           .when(L.worktree, (el) => el.child(div().flex_1().on_mouse_down("left", (_e, cx) => cx.stop_propagation())
             .child(Input.new(L.branch).h(26).px(8).items_center().rounded(6).border(1).border_color(t.input).bg(t.background).text_color(t.foreground).text_size(12))))))
         .child(h_flex().gap(8).items_center()
-          .when(info === false && !!task.notes, (el) => el.child(link(`usenotes-${task.id}`, "Use notes", () => L.msg.set_value(task.notes))))
+          .when(info === false && !!task.notes, (el) => el.child(link(`usenotes-${task.id}`, "Use notes", () => L.msg.set_value(L.msg.value() === L.pre ? L.pre + task.notes : task.notes))))
           .child(div().flex_1())
-          .child(this.chip(t, `go-${task.id}`, L.busy ? "Launching…" : "Launch  ↵", true, (cx) => { if (!L.busy) cx.spawn((cx) => this.doLaunch(task, cx)); })))
+          .child(this.chip(t, `go-${task.id}`, L.busy ? "Launching…" : "Launch  ↵", true, (cx) => this.goLaunch(task, cx))))
         .when(!!L.error, (el) => el.child(div().text_size(11.5).text_color(t.blocked).child(L.error))))
       .when(info, (el) => el.child(h_flex().gap(12).pt(2).justify_end()
         .child(link(`arch-${task.id}`, "Archive", (cx) => { this.open = null; this.shelve(task, cx); }))
@@ -1918,18 +2251,28 @@ export default class Board extends View {
       }));
   }
 
+  // A change that couldn't be saved. Its own bar, above the other: that one may hold an open question.
+  alertBar(t) {
+    return h_flex().id("alert").flex_none().h(36).px(14).gap(10).items_center().border_t(1).border_color(t.border).bg(alpha(t.blocked, "22")).text_size(12.5).text_color(t.blocked)
+      .child(div().min_w(0).truncate().child(this.alert)).child(div().flex_1())
+      .child(this.chip(t, "alert-ok", "OK", false, () => { this.alert = null; }));
+  }
+
   bottomBar(t) {
     const b = this.bar;
     if (!b && !this.attach) return null;
     const box = h_flex().id("bar").flex_none().h(36)
       // A question left open must not catch a later key (enter, y, n) meant for something else: a click
       // anywhere else answers no.
-      .on_mouse_down_out((_e, cx) => { if (this.bar?.kind === "confirm" || this.bar?.kind === "move") { const no = this.bar.no; this.bar = null; no?.(cx); cx.notify(); } }).px(14).gap(10).items_center().border_t(1).border_color(t.border).bg(t.chrome).text_size(12.5).text_color(t.foreground);
+      .on_mouse_down_out((_e, cx) => { if (["confirm", "move", "links", "keep"].includes(this.bar?.kind)) { const no = this.bar.no; this.bar = null; no?.(cx); cx.notify(); } }).px(14).gap(10).items_center().border_t(1).border_color(t.border).bg(t.chrome).text_size(12.5).text_color(t.foreground);
     if (this.attach) return box.child(`Add "${this.attach.name}" to a task: move to it (h j k l), enter adds it`).child(div().flex_1())
       .child(this.chip(t, "attach-x", "Cancel (esc)", false, () => { this.attach = null; }));
     if (b.kind === "note") return box.child(b.text).child(div().flex_1()).child(this.chip(t, "bar-ok", "OK", false, () => { this.bar = null; }));
     if (b.kind === "help") return this.helpPanel(t);
     if (b.kind === "move") return box.child("Move to:").children((this.cols ?? []).slice(1, 10).map((c, i) => div().text_color(t.muted).child(`${i + 1} ${c.name}`)));
+    if (b.kind === "links") return box.child(b.off ? "Take off the card:" : "Open:").children(taskLinks(this.task(b.task)).slice(0, 9).map((u, i) => div().text_color(t.muted).child(`${i + 1} ${linkLabel(u)}`)))
+      .child(div().flex_1()).child(div().text_color(t.dim).child(b.off ? "x back to open" : "x take one off"));
+    if (b.kind === "keep") return box.child("Keep a link on the card: 1–9, again to take it off");
     return box.child(div().min_w(0).truncate().child(b.text))
       .when(!!b.never, (el) => el.child(this.chip(t, "bar-never", `${b.neverOn ? "☑" : "☐"} Don't ask again`, false, () => { b.neverOn = !b.neverOn; })))
       .child(div().flex_1())
@@ -1944,8 +2287,8 @@ export default class Board extends View {
   helpPanel(t) {
     const groups = [
       ["Move", [["h l", "columns"], ["j k", "cards"], ["g G", "first, last"], ["H L", "card to next column"], ["K J", "card up, down"], ["m", "move to column…"], ["space", "to Done"]]],
-      ["Tasks", [["n", "new"], ["e", "rename"], ["i", "notes"], ["x", "archive"], ["d", "delete (archived, gone in 30 days)"], ["X", "archive all of Done"], ["c", "column menu"]]],
-      ["Agents", [["enter", "pick one of the task's agents"], ["1–9", "open agent (picked: its link)"], ["a", "launch an agent"], ["x", "picked: off the task"], ["e", "Inbox: make it a task"], ["t", "Inbox: add to a task"]]],
+      ["Tasks", [["n", "new"], ["e", "rename"], ["i", "notes"], ["p", "its links: open, take off"], ["x", "archive"], ["d", "delete (archived, gone in 30 days)"], ["X", "archive all of Done"], ["c", "column menu"]]],
+      ["Agents", [["enter", "pick one of the task's agents"], ["1–9", "open agent (picked: its link)"], ["a", "launch an agent"], ["p", "picked: keep a link on the card"], ["x", "picked: off the task"], ["e", "Inbox: make it a task"], ["t", "Inbox: add to a task"]]],
       ["Board", [["/", "filter"], ["s S", "space chips"], ["esc", "clear filter"], ["u U", "undo, redo"], ["A", "archive view"], ["?", "close"]]],
     ];
     return v_flex().id("help").flex_none().px(14).py(10).gap(8).border_t(1).border_color(t.border).bg(t.chrome).text_size(12)
@@ -2129,7 +2472,7 @@ export default class Board extends View {
         .child(this.chip(t, "new-task", "+ Task", false, (cx) => this.addTask(this.board.columns[0]?.id, cx)))
         .child(this.chip(t, "keys", "?", this.bar?.kind === "help", () => { this.bar = this.bar?.kind === "help" ? null : { kind: "help" }; }))
         .child(inOverlay
-          ? this.chip(t, "close", "Close", false, () => closeOverlay(props().overlay))
+          ? this.chip(t, "close", "Close", false, () => { this.closePopup(); })
           : find(layout(), "corral-view") ? this.chip(t, "back", "← Terminals", false, () => flip("main")) : div()))
       .when(!!this.nextUp(t, now), (el) => el.child(this.nextUp(t, now)))
       .when(!this.archiveView && !!this.spaceChips(t), (el) => el.child(this.spaceChips(t)))
@@ -2157,6 +2500,7 @@ export default class Board extends View {
         })
         .child(h_flex().id("cols").absolute().top(0).bottom(0).left(-(this.scrollX ?? 0)).p(10).gap(10).items_stretch()
           .children(cols.map((c) => this.column(t, c, now))))))
+      .when(!!this.alert, (el) => el.child(this.alertBar(t)))
       .when(!!this.bottomBar(t), (el) => el.child(this.bottomBar(t)))
       .when(!!ghost, (el) => el.child(ghost));
   }

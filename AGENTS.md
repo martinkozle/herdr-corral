@@ -11,8 +11,17 @@ current status and notes; read it too if it exists.
 
 - Edit in this repo, then run `scripts/dev-sync.sh`: it copies the mods into
   `~/.config/herdr-app/mods` (hot reload doesn't follow a symlink) and runs
-  `herdr-app check` on each. Trust that check, not `node --check`; a render
+  `herdr-app check` on each. It also refreshes a copy of the `corral` command in
+  `~/.local/bin` if there is one. Trust that check, not `node --check`; a render
   error only shows in the window.
+- Run `python3 -m unittest discover tests` after a change to `store.js`,
+  `corral-board/bin/corral` or how the board saves. It uses a temporary app
+  home and stub `hc` and `herdr-app`; the parts that run the board's own code
+  need node. The tests run several at a time, each in its own folder; one that
+  patches this process (`mock`, the environment) is marked `@alone`. The lock,
+  the file format, the backups, the log and the comparison behind it exist
+  twice, in `store.js` and in `bin/corral`, as do a link's tidy form and label
+  (`cache.js`): change both.
 - Look at the result with `herdr-app shot`. Don't press keys or move the
   mouse in someone's open window: ask them to try interactions, and say
   plainly what you couldn't verify.

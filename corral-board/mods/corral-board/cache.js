@@ -46,6 +46,37 @@ export function linkGroup(url) {
   return url.match(/\/browse\/([A-Z][A-Z0-9_]+)-\d+$/)?.[1] ?? `${url.match(/^https?:\/\/([^/]+)/)?.[1]}/${repoOf(url)}`;
 }
 
+// A link as a card keeps it (as tidy_url in bin/corral: change both): a PR or an issue without what follows its
+// number (/files, /overview, ?focusedId=), so the same one is never there twice. Null when it isn't http(s).
+export function tidyUrl(text) {
+  const m = String(text ?? "").trim().match(/^(https?):\/\/([^/?#\s]*@)?([^/?#\s@]+)([^\s\x00-\x1f\x7f-\x9f]*)$/i);
+  if (!m || m[0].length > 2000) return null;
+  const url = `${m[1].toLowerCase()}://${m[2] ?? ""}${m[3].toLowerCase()}${m[4]}`.replace(/^https?:\/\/(?:www\.)?github\.com(?![^/?#])/, "https://github.com");
+  const pr = url.match(new RegExp(`^(?:${PR_RE.source})`))?.[0];
+  if (pr && !/^[\w-]/.test(url.slice(pr.length))) return pr;
+  return /[?#]/.test(url) ? url : url.replace(/\/+$/, "");
+}
+
+// What two links must share to be the same one: GitHub doesn't tell owners and repositories apart by case.
+export const linkKey = (url) => (tidyUrl(url) ?? url).replace(/^https:\/\/github\.com\/[^/?#]+(\/[^/?#]+)?/, (x) => x.toLowerCase());
+
+// A card link's short name (as link_label in bin/corral): a PR's or an issue's, for any other page its host
+// and last part.
+export function linkLabel(url) {
+  if (new RegExp(`^(?:${PR_RE.source})$`).test(url)) return prLabel(url);
+  const bare = url.replace(/[?#].*/, "");
+  const issue = bare.match(/\/([^/]+)\/(?:-\/)?issues\/(\d+)\/?$/);
+  if (issue) return `${issue[1]} #${issue[2]}`;
+  const [host, ...path] = bare.replace(/^https?:\/\//, "").replace(/^www\./, "").split("/");
+  let last = path.filter(Boolean).pop() ?? "";
+  try { last = decodeURIComponent(last.replaceAll("+", " ")); } catch (_e) { /* as it is */ }
+  last = last.replace(/[\x00-\x1f\x7f-\x9f]/g, "").split(/\s+/).filter(Boolean).join(" ");
+  // An id or a page's machinery says nothing.
+  if (!last || /^(?:(?=.*\d)[\w-]{16,}|edit|view|index(\.\w+)?|\w+\.action)$/.test(last)) return host;
+  const all = [...`${host}: ${last}`];
+  return all.length <= 40 ? all.join("") : `${all.slice(0, 39).join("")}…`;
+}
+
 export const hostOf = (url) => url.match(/^https?:\/\/([^/]+)/)?.[1] ?? "";
 const TTL = { "1h": 3600000, "5m": 300000 };
 
