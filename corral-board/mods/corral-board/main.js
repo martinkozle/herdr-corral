@@ -8,23 +8,24 @@ import { Store, newId, mergeNotes, taskLinks, archived, claimed, newClaim, DIR }
 import { Cache, warmth, warmthColor, prLinks, prLabel, linkGroup, linkLabel, linkKey, tidyUrl, repoOf, groupUrl } from "./cache.js";
 import { Codex } from "./codex.js";
 import { GhPrs } from "./gh.js";
+import { ago, away, dayOf, dayText, parseDay, oneLine, waitOf, setWait, leaveWait, isDue, waitParts, waitingColumn, doneColumn } from "./wait.js";
 
 const ICONS = "mods/workspace-chrome";
-const COL_W = 280;
-const GAP = 6;        // between cards in a column
+const COL_W = 320;
+const GAP = 14;       // between cards in a column: clearly more than the 6px between the parts of a card
 // Autoscroll while dragging: within EDGE px of the columns area's left or right side, or of a column's top
 // or bottom, the board (or that column) scrolls, faster nearer the edge: from 2 up to AUTO_MAX px a frame.
 const EDGE = 48;
 const AUTO_MAX = 18;
 const FRAME = 16;     // ms between autoscroll steps
-// Event positions and on_size_change sizes are window px; what we write (.w(280), our scroll offsets) is
+// Event positions and on_size_change sizes are window px; what we write (.w(320), our scroll offsets) is
 // scaled by the zoom. Divide by this, read live (the zoom can change), before mixing the two.
 const zoom = () => Number(settings()?.zoom) || 1;
 const INBOX = "inbox";
 const CUSTOM = "__custom";
 // In notes and the first message, Enter saves / launches and Shift+Enter is a new line, as in Claude Code.
 // Bump on every change: shown in the header and the ? bar, to see which build is running.
-const BUILD = "0.1.20";
+const BUILD = "0.1.21";
 
 // Demo mode, for screenshots: with corral/demo.json present the board shows that file's board, spaces and
 // agents instead of the real ones, and saves, labels and polls nothing. See RECIPE "Demo mode".
@@ -37,6 +38,7 @@ const src = {
 
 // demo.json: { board, spaces: [{ id, name, color }], agents: [{ address, task?, title, app, space, status,
 // cache?: { min, ttl } }] }. Program icons are borrowed from a real agent of the same app, when one runs.
+// A task's wait is given in days from now, so it never goes stale: { for, days (ago), in (days ahead) }.
 function loadDemo(d) {
   const real = agents();
   const now = Date.now();
@@ -49,6 +51,9 @@ function loadDemo(d) {
       status_ms: now - (a.waited ?? 3) * 60000,
       demo: a.cache ? { expires: now + a.cache.min * 60000, ttl: a.cache.ttl ?? "1h", waitingFor: null } : null })),
   };
+  for (const t of d.board.tasks) {
+    if (t.wait) t.wait = { for: t.wait.for ?? "", since: now - (t.wait.days ?? 0) * 86400000, until: t.wait.in == null ? null : parseDay(`+${t.wait.in}d`, dayOf(now)) };
+  }
   return d.board;
 }
 
@@ -92,6 +97,13 @@ function flip(to, refocus = true) {
 // A theme color with this alpha (two hex digits). Theme colors may already carry one (#rrggbbaa).
 const alpha = (c, a) => (c ?? "#000000").slice(0, 7) + a;
 
+// Text you read at length (notes, what a card waits for): softer than a title, clearly stronger than `muted`.
+const prose = (t) => alpha(t.foreground, "cc");
+
+// A card's fill over the theme's surface, which is almost the canvas: a thin layer of the text color, so it stands
+// out in dark and light themes. The card must be `relative()`, and this its first child.
+const lift = (t) => div().absolute().top(0).left(0).right(0).bottom(0).rounded(7).bg(alpha(t.foreground, "0f"));
+
 // A space's tile, as Herdr's spaces sidebar draws it: its first letter on its color. The spaces mod assigns
 // the colors (shared "space.colors": space id → ansiN); MARK is that mod's own table of them. Without the
 // spaces mod no color is assigned and every tile shows its default.
@@ -117,11 +129,6 @@ function placeOf(s) {
   return panes().find((p) => tabs.has(p.tab) && p.cwd)?.cwd || s?.folder || null;
 }
 const slug = (branch) => branch.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
-// How long ago, short: "<1m", "6m", "2h", "3d".
-function ago(ms, now) {
-  const m = Math.floor((now - ms) / 60000);
-  return m < 1 ? "<1m" : m < 60 ? `${m}m` : m < 1440 ? `${Math.floor(m / 60)}h` : `${Math.floor(m / 1440)}d`;
-}
 
 // Since when an agent has been waiting on you, as plain words (never a pill, so it can't be read as the
 // cache badge): "waiting 6m", for needs you or done and not looked at. Null otherwise: Herdr's status_ms is
@@ -248,6 +255,8 @@ export default class Board extends View {
     this.bar = null;       // the bottom prompt: confirm, move picker or help
     this.alert = null;     // a change that couldn't be saved, said in its own bar (a question may be open in the other)
     this.unsaved = new Map(); // task id → { text, before }: notes that couldn't be saved, back in the box when it opens
+    this.unsavedWait = new Map(); // the same for what a card waits for: { why, day, before }
+    this.waitEdit = null;  // the open editor of what a card waits for: see startWait
     this.names = new Map(); // the same for names: "new", "newcolumn" or "<kind>:<id>" → the texts typed, oldest first
     this.holds = new Map(); // address → { n, was }: changes that label this agent, not done yet, and its label before them
     this.sent = new Map();  // address → { id, at }: the label last asked for, which Herdr's data may not show yet
@@ -293,7 +302,7 @@ export default class Board extends View {
         // Never out of a text box that has (or was just given) the keyboard.
         for (const ms of [0, 60, 200]) {
           if (ms) await cx.sleep(ms);
-          if (this.inputs.size || this.rename || this.notesEdit || this.boxJustFocused()) break;
+          if (this.inputs.size || this.rename || this.notesEdit || (this.waitEdit && !this.waitEdit.error) || this.boxJustFocused()) break;
           this.focus.focus();
         }
         cx.notify();
@@ -344,6 +353,7 @@ export default class Board extends View {
   liveInputs() {
     const L = this.open && this.launch;
     return new Set([this.filterState, this.open && this.openMode === "info" && this.notes, this.notesEdit && this.task(this.notesEdit.id) && this.notesEdit.state, this.rename?.state,
+      ...(this.waitEdit?.boxes ?? []),
       L && L.msg, L && L.agent === CUSTOM && L.custom, L && L.worktree && L.branch].filter(Boolean));
   }
 
@@ -410,7 +420,8 @@ export default class Board extends View {
 
   // Closes the popup once its saves are done: closing cancels them. A lock someone holds can't keep it open
   // (4s at most); a change that failed meanwhile is told in a notification, as its bar goes too.
-  async closePopup() {
+  // stay (the Close button): an editor whose date can't be read keeps the popup open; else that is told as well.
+  async closePopup(stay = false) {
     const id = props()?.overlay;
     if (!id || this.closing) return;
     if (this.working) {
@@ -421,11 +432,16 @@ export default class Board extends View {
       if (lost) notify({ title: "Corral Board", body: lost, level: "error" });
       this.closing = false;
     }
+    const ed = this.waitEdit;
+    if (ed?.error) {
+      if (stay) { this.focusBox(ed.boxes[1]); return; }
+      notify({ title: "Corral Board", body: `Not saved: what "${this.task(ed.id)?.title ?? "the card"}" waits for. ${ed.error}.`, level: "error" });
+    }
     closeOverlay(id);
   }
 
   // Herdr's last call as this copy goes, however it was closed.
-  async close(_cx) { await this.store?.close(); }
+  async close(_cx) { this.closed = true; await this.store?.close(); }
 
   // The task an agent's label names, counting one just set that Herdr's data doesn't show yet.
   labelOf(term) {
@@ -630,7 +646,7 @@ export default class Board extends View {
   // The Archive view's rows: newest first, through the filter.
   archived() {
     const f = this.filter;
-    return archived(this.board).reverse().filter((x) => !f || `${x.title}\n${x.notes ?? ""}\n${(x.agents ?? []).map((a) => a.name).join("\n")}`.toLowerCase().includes(f));
+    return archived(this.board).reverse().filter((x) => !f || `${x.title}\n${x.notes ?? ""}\n${waitOf(x)?.for ?? ""}\n${(x.agents ?? []).map((a) => a.name).join("\n")}`.toLowerCase().includes(f));
   }
 
   archiveKey(k, cx) {
@@ -787,6 +803,12 @@ export default class Board extends View {
       .children(list.map((s) => chip(s.id, s.name, count.get(s.id), s)));
   }
 
+  // Whether a task passes the text filter, and the space filter.
+  textMatch(t) {
+    return !this.filter || `${t.title}\n${t.notes ?? ""}\n${waitOf(t)?.for ?? ""}\n${t.agents.map((a) => a.name).join("\n")}`.toLowerCase().includes(this.filter);
+  }
+  spaceMatch(t, ags) { return !this.spaceFilter || this.spacesOf(t, ags).has(this.spaceFilter); }
+
   // Columns as shown: Inbox first (agents in no task), then the board's, filtered.
   shown(terms, ags) {
     const claimed = new Set();
@@ -795,8 +817,7 @@ export default class Board extends View {
     this.inboxAll = inbox; // before any filter: the space chips count from it
     const f = this.filter;
     const sf = this.spaceFilter;
-    const match = (t) => (!f || `${t.title}\n${t.notes ?? ""}\n${t.agents.map((a) => a.name).join("\n")}`.toLowerCase().includes(f))
-      && (!sf || this.spacesOf(t, ags).has(sf));
+    const match = (t) => this.textMatch(t) && this.spaceMatch(t, ags);
     return [
       { id: INBOX, name: "Inbox", items: inbox.filter((a) => (!f || agentName(a).toLowerCase().includes(f)) && (!sf || a.space === sf)).map((a) => ({ kind: "inbox", id: a.address, agent: a })) },
       ...this.board.columns.map((c) => ({ id: c.id, name: c.name, items: this.board.tasks.filter((t) => t.column === c.id && match(t)).map((t) => ({ kind: "task", id: t.id, task: t })) })),
@@ -806,7 +827,7 @@ export default class Board extends View {
   // ---- changes ----
 
   // The Done column: the board's own, else one named "Done". None: space, X and Clear aren't offered.
-  doneColumn() { return this.board.columns.find((c) => c.id === "done") ?? this.board.columns.find((c) => c.name.trim().toLowerCase() === "done") ?? null; }
+  doneColumn() { return doneColumn(this.board); }
   askClearDone() {
     const done = this.doneColumn();
     if (!done) { this.bar = { kind: "note", text: "No Done column: name a column Done." }; return; }
@@ -819,7 +840,9 @@ export default class Board extends View {
     const from = b.tasks.findIndex((t) => t.id === taskId);
     if (from < 0) return; // gone meanwhile
     const [task] = b.tasks.splice(from, 1);
+    const was = task.column;
     task.column = col;
+    leaveWait(b, task, was);
     task.updated = Date.now();
     delete task.by; // you moved it: the card no longer says who did before
     const inCol = b.tasks.filter((t) => t.column === col);
@@ -856,7 +879,9 @@ export default class Board extends View {
     const from = b.tasks.findIndex((t) => t.id === taskId);
     if (from < 0) return;
     const [task] = b.tasks.splice(from, 1);
+    const was = task.column;
     task.column = col;
+    leaveWait(b, task, was);
     task.updated = Date.now();
     delete task.by;
     const at = (id) => (id ? b.tasks.findIndex((t) => t.id === id && t.column === col) : -1);
@@ -902,8 +927,9 @@ export default class Board extends View {
       const items = (this.cols ?? [])[colAt(over.col)]?.items ?? [];
       const before = items[over.index]?.id ?? null;
       const after = before ? null : items.at(-1)?.id ?? null;
-      if (before !== press.id && after !== press.id) this.change((b) => this.placeNear(b, press.id, over.col, before, after), cx);
+      const move = (how) => { if (before !== press.id && after !== press.id) this.change((b) => this.placeNear(b, press.id, over.col, before, after), cx, how); };
       this.follow = { id: press.id, c: colAt(over.col) };
+      this.intoWaiting(press.id, over.col, press.id, cx, move);
       return;
     }
     // An agent: from the Inbox, or a row of a task (press.from).
@@ -936,8 +962,8 @@ export default class Board extends View {
       const items = (this.cols ?? [])[colAt(over.col)]?.items ?? [];
       const before = items[over.index]?.id ?? null;
       const after = before ? null : items.at(-1)?.id ?? null;
-      this.change((b) => { const row = take(b); const tk = this.newTask(b, over.col, agentName(a), a); tk.id = id; tk.agents = [row]; this.placeNear(b, id, over.col, before, after); }, cx, { addrs: [a.address] });
       this.follow = { id, c: colAt(over.col) };
+      this.intoWaiting(id, over.col, a.address, cx, (how) => this.change((b) => { const row = take(b); const tk = this.newTask(b, over.col, agentName(a), a); tk.id = id; tk.agents = [row]; this.placeNear(b, id, over.col, before, after); }, cx, { addrs: [a.address], ...how }));
     }
   }
 
@@ -1267,7 +1293,9 @@ export default class Board extends View {
         // Esc on notes: unchanged closes; changed asks before discarding (a long note mustn't be lost to a
         // stray key). Esc cancels a rename.
         const ed = this.notesEdit;
-        if (ed && ed.state.value().trim() === ed.before.trim()) this.cancelNotes(ed, cx);
+        const wait = this.waitEdit?.boxes.some((s) => this.inputs.has(s)) ? this.waitEdit : null;
+        if (wait) this.escWait(wait, cx);
+        else if (ed && ed.state.value().trim() === ed.before.trim()) this.cancelNotes(ed, cx);
         else if (ed) {
           ed.asking = true; // the field loses the keyboard now; that blur must not save
           this.focus.focus();
@@ -1277,6 +1305,10 @@ export default class Board extends View {
         } else this.cancelRename(cx);
         cx.notify();
       }
+      // The two boxes of what a card waits for: ↓ and ↑ go from one to the other.
+      const boxes = this.waitEdit?.boxes ?? [];
+      if (k === "down" && this.inputs.has(boxes[0])) this.focusBox(boxes[1]);
+      if (k === "up" && this.inputs.has(boxes[1])) this.focusBox(boxes[0]);
       return;
     }
     const cols = this.cols ?? [];
@@ -1289,18 +1321,22 @@ export default class Board extends View {
     const task = pending ?? (item?.kind === "task" ? item.task : null);
     const clamp = () => { this.sel.c = Math.max(0, Math.min(cols.length - 1, this.sel.c)); this.sel.i = Math.max(0, Math.min((cols[this.sel.c]?.items.length ?? 1) - 1, this.sel.i)); };
     // Moves the selected task to column j (at its end) and keeps it selected; an Inbox agent becomes a new
-    // task there, named after it, as when it's dropped on a column.
-    const sendTo = (j) => {
+    // task there, named after it, as when it's dropped on a column. ask: into Waiting, it asks what for.
+    const sendTo = (j, ask = false) => {
       if (j < 1 || j >= cols.length) return;
       if (task) {
-        this.change((b) => this.place(b, task.id, cols[j].id, Infinity), cx);
+        const move = (how) => this.change((b) => this.place(b, task.id, cols[j].id, Infinity), cx, how);
         this.follow = { id: task.id, c: j };
+        if (ask) this.intoWaiting(task.id, cols[j].id, task.id, cx, move);
+        else move();
       } else if (item?.kind === "inbox") {
         const a = item.agent;
         const id = newId("t");
         this.label(a.address, id);
-        this.change((b) => { this.newTask(b, cols[j].id, agentName(a), a).id = id; this.place(b, id, cols[j].id, Infinity); }, cx, { addrs: [a.address] });
+        const move = (how) => this.change((b) => { this.newTask(b, cols[j].id, agentName(a), a).id = id; this.place(b, id, cols[j].id, Infinity); }, cx, { addrs: [a.address], ...how });
         this.follow = { id, c: j };
+        if (ask) this.intoWaiting(id, cols[j].id, a.address, cx, move);
+        else move();
       } else return;
       this.sel = { c: j, i: Infinity };
     };
@@ -1325,7 +1361,7 @@ export default class Board extends View {
     }
     if (this.bar?.kind === "move") {
       const n = parseInt(k, 10);
-      if (n >= 1 && n < cols.length) sendTo(n);
+      if (n >= 1 && n < cols.length) sendTo(n, true);
       this.bar = null; cx.notify(); return;
     }
     // The card's links by number (p): a digit opens one, or takes it off after x.
@@ -1411,6 +1447,8 @@ export default class Board extends View {
     this.alert = null;
     // Moving the selection yourself stops it following a moved task.
     if (NAV.includes(k)) this.follow = null;
+    // An editor kept open (its date can't be read) while the board has the keyboard: esc closes that first.
+    if (k === "escape" && this.waitEdit) { this.escWait(this.waitEdit, cx); cx.notify(); return; }
     switch (k) {
       case "h": case "left": this.sel.c--; break;
       case "l": case "right": this.sel.c++; break;
@@ -1455,6 +1493,7 @@ export default class Board extends View {
         break;
       case "a": if (task) this.openTask(task, cx, "launch"); break;
       case "i": if (task) this.startNotes(task); break;
+      case "w": if (task) this.startWait(task.id, cx); break;
       case "x": if (task) this.shelve(task, cx); break;
       case "d": if (task) this.ask(`Delete "${task.title}"?`, (cx) => this.shelve(task, cx, true)); break;
       case "u": this.undo(cx); break;
@@ -1555,7 +1594,7 @@ export default class Board extends View {
         })
         .on_click((_e, cx) => { cx.stop_propagation(); if (!this.wasDrag()) this.goTo(a); }))
       // An ended Claude agent: dashed, and a click resumes its conversation in a new tab.
-      .when(resumable, (el) => el.border(1).border_dashed().border_color(t.input).cursor_pointer().hover((s) => s.bg(t.hover))
+      .when(resumable, (el) => el.border(1).border_dashed().border_color(t.border).cursor_pointer().hover((s) => s.bg(t.hover))
         .tooltip("Resume this conversation")
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click((_e, cx) => { cx.stop_propagation(); here(); if (!this.wasDrag()) cx.spawn((cx) => this.revive(taskId, row, cx)); }))
@@ -1681,8 +1720,8 @@ export default class Board extends View {
   }
 
   // The column's own space: the gaps between cards, and below the last. In a gap, the spot the mouse came
-  // from (the half of the card above or below) still holds; only coming in from elsewhere, or below the last
-  // card, means its end.
+  // from (the half of the card above or below) still holds. Coming in from elsewhere overAt finds the gap; this
+  // is for below the last card, or cards not measured yet: the end.
   bodyOver(col) {
     return this.over?.col === col.id && this.over.index != null ? this.over : { col: col.id, index: col.items.length };
   }
@@ -1737,7 +1776,8 @@ export default class Board extends View {
     for (let i = 0; i < col.items.length; i++) {
       const p = this.cardPos(col, i);
       if (!p) return undefined;
-      if (y < p.top) break; // the gap above this card
+      // The gap above this card: the spot the mouse came from holds, and from elsewhere it is this one.
+      if (y < p.top) return this.over?.col === col.id && this.over.index != null ? this.over : { col: col.id, index: i };
       if (y <= p.top + p.h) return this.cardOver(col, col.items[i], i, y - p.top, p.h);
     }
     return this.bodyOver(col);
@@ -1833,8 +1873,6 @@ export default class Board extends View {
     });
   }
 
-  close() { this.closed = true; }
-
   // Forgets measurements and offsets of cards and columns no longer shown (only when there are more of them
   // than shown, so most renders skip it).
   prune(cols) {
@@ -1868,7 +1906,7 @@ export default class Board extends View {
       ids = from.ids ?? [];
     }
     // Never while you're mid-edit: an open launch form (its typed message) or a text box stays as it was.
-    if (!ids.length || this.open || this.typing || this.rename || this.notesEdit) return;
+    if (!ids.length || this.open || this.typing || this.rename || this.notesEdit || this.waitEdit) return;
     const want = new Set(ids);
     for (const [c, col] of cols.entries()) {
       const i = col.items.findIndex((x) => (x.kind === "inbox" ? want.has(x.agent.address) : x.task.agents.some((r) => want.has(r.address))));
@@ -1939,10 +1977,192 @@ export default class Board extends View {
     this.focus.focus();
   }
 
+  // ---- what a card waits for ----
+
+  // The due cards, oldest date first.
+  due(now) {
+    const today = dayOf(now);
+    const on = new Set(this.board.columns.map((c) => c.id));
+    return this.board.tasks.filter((t) => on.has(t.column) && isDue(this.board, t, today)).sort((a, b) => (waitOf(a).until < waitOf(b).until ? -1 : waitOf(a).until > waitOf(b).until ? 1 : 0));
+  }
+
+  // Selects a card and scrolls to it, clearing a filter that hides it.
+  showCard(task, cx) {
+    if (!this.textMatch(task)) { this.filterState.set_value(""); this.filter = ""; }
+    if (!this.spaceMatch(task, this.ags)) this.spaceFilter = null;
+    this.archiveView = this.pickAgent = this.colMenu = this.cardMenu = null;
+    const c = this.board.columns.findIndex((x) => x.id === task.column) + 1;
+    this.follow = { id: task.id, c };
+    this.sel = { c, i: Infinity };
+    this.reveal = true;
+    this.revealCard = Date.now();
+    this.focus.focus();
+    cx.notify();
+  }
+
+  // Runs a move by drag or by m; into Waiting from elsewhere, the card then asks what it waits for. At once, not
+  // when the move is saved: what is typed next is meant for the box. key: what its text is kept under.
+  intoWaiting(id, col, key, cx, move) {
+    const task = this.task(id);
+    if (col !== waitingColumn(this.board)?.id || task?.column === col) { move(); return; }
+    let ed = null;
+    // Not moved: no box for it. What was typed (saved in vain, maybe, as its card isn't there) is kept.
+    move({ failed: () => {
+      if (!ed || ed.cancelled) return;
+      if (this.waitTyped(ed)) this.keepWait(ed);
+      if (this.waitEdit !== ed) return;
+      const here = ed.boxes.find((s) => this.inputs.has(s));
+      ed.done = true;
+      this.waitEdit = null;
+      if (here) this.refocus(here);
+    } });
+    ed = this.startWait(id, cx, key);
+    this.revealCard = Date.now();
+  }
+
+  // The editor of what a card waits for: two boxes in the card, the reason and the day.
+  startWait(id, cx, key = id) {
+    const open = this.waitEdit;
+    if (open?.id === id) { this.focusBox(open.boxes[open.error ? 1 : 0]); return open; }
+    // Text that couldn't be saved last time is still there.
+    const kept = this.unsavedWait.get(key);
+    this.unsavedWait.delete(key);
+    const w = waitOf(this.task(id));
+    // before: what this text started from; only what the person changed is saved, the rest stays as an agent may
+    // have set it meanwhile. coming: its card isn't on the board yet.
+    const before = kept?.before ?? { for: w?.for ?? "", until: w?.until ?? null };
+    const texts = [kept?.why ?? before.for, kept?.day ?? before.until ?? ""];
+    const ed = { id, key, before, coming: !this.task(id), wasDone: this.task(id)?.column === this.doneColumn()?.id, error: null, boxes: [] };
+    ed.boxes = [this.input("Waiting for…", texts[0], () => {}), this.input("Check again on…", texts[1], () => { ed.error = null; })];
+    for (const s of ed.boxes) {
+      s.on("submit", (_e, cx) => { this.saveWait(cx, ed); if (ed.error) this.focusBox(ed.boxes[1]); });
+      s.on("blur", (_e, cx) => this.leftWait(cx, ed));
+    }
+    this.waitEdit = ed;
+    if (open) this.saveWait(cx, open); // one left open with a date that can't be read
+    this.focusBox(ed.boxes[0]);
+    this.toEnd(ed.boxes[0], texts[0], () => this.waitEdit === ed);
+    return ed;
+  }
+
+  // Whether an editor holds something else than it started from.
+  waitTyped(ed) { return oneLine(ed.boxes[0].value()) !== ed.before.for || ed.boxes[1].value().trim() !== (ed.before.until ?? ""); }
+  // Under the card once it is there (one from the Inbox may be saved by now), as w looks for it by that.
+  waitKey(ed) { return this.task(ed.id) ? ed.id : ed.key; }
+  keepWait(ed) { this.unsavedWait.set(this.waitKey(ed), { why: ed.boxes[0].value(), day: ed.boxes[1].value(), before: ed.before }); }
+
+  // A box lost the keyboard: to the other one, or the person clicked away, which saves. Only a moment later can
+  // that be told; it counts as a save under way, so closing the popup waits for it.
+  leftWait(cx, ed) {
+    if (ed.done || ed.asking) return;
+    this.work(cx, async (cx) => {
+      await cx.sleep(30);
+      if (!ed.boxes.some((s) => this.inputs.has(s))) this.saveWait(cx, ed);
+      cx.notify();
+    });
+  }
+
+  // Saves the editor (Enter, Save, or clicking away). A day that can't be read keeps it open and says so.
+  saveWait(cx, ed = this.waitEdit) {
+    if (!ed || ed.asking || ed.done) return;
+    const [why, day] = [oneLine(ed.boxes[0].value()), ed.boxes[1].value().trim()];
+    const until = day ? parseDay(day, dayOf(Date.now())) : null;
+    if (day && !until) {
+      ed.error = `Can't read "${day}": try 5 jan, fri or +3d`;
+      // Another card's editor took its place: the text waits for the next time.
+      if (this.waitEdit !== ed) { ed.done = true; this.keepWait(ed); this.alert = `Couldn't save when to check again: ${ed.error}. Open it again (w): your text is kept.`; }
+      cx.notify();
+      return;
+    }
+    ed.done = true;
+    if (this.waitEdit === ed) this.waitEdit = null;
+    // The keyboard goes back to the board, unless another box has it by now.
+    if (![...this.inputs].some((s) => !ed.boxes.includes(s))) this.refocus(ed.boxes.includes(this.lastBox) ? this.lastBox : ed.boxes[0]);
+    cx.notify();
+    if (why === ed.before.for && until === ed.before.until) return;
+    ed.asked = true;
+    let there = false, over = false;
+    this.work(cx, async (cx) => {
+      const ok = await this.save((b) => {
+        const tk = b.tasks.find((t) => t.id === ed.id);
+        there = !!tk;
+        if (!tk) return;
+        // Someone moved it to Done while the editor was open: it waits no more.
+        over = !ed.wasDone && tk.column === doneColumn(b)?.id;
+        if (over) return;
+        const now = waitOf(tk);
+        ed.was = tk.wait;
+        setWait(tk, why !== ed.before.for ? why : now?.for ?? "", until !== ed.before.until ? until : now?.until ?? null, Date.now());
+        ed.saved = JSON.stringify(tk.wait);
+      }, {
+        failed: () => { if (!ed.cancelled) this.keepWait(ed); },
+        say: (why) => `Couldn't save what it waits for: ${why}. ${ed.cancelled ? "It is as it was." : "Open it again (w): your text is kept."}`,
+      });
+      if (ok && there) for (const k of [ed.key, ed.id]) this.unsavedWait.delete(k);
+      if (ok && over) this.alert = "Not saved: the card went to Done meanwhile, so it waits for nothing."; // kept when its move failed
+      cx.notify();
+    });
+  }
+
+  // Esc: closes an unchanged editor, asks before it drops what was typed (as for notes).
+  escWait(ed, cx) {
+    if (!this.waitTyped(ed)) { this.cancelWait(ed, cx); return; }
+    const box = ed.boxes.find((s) => this.inputs.has(s)) ?? ed.boxes[ed.error ? 1 : 0];
+    ed.asking = true; // the box loses the keyboard now; that blur must not save
+    this.focus.focus();
+    this.ask("Discard what you typed?", (cx) => this.cancelWait(ed, cx), { no: () => { ed.asking = false; this.focusBox(box); } });
+  }
+
+  // Back to what it was, also when clicking the button saved it already (the box lost the keyboard first).
+  cancelWait(ed, cx) {
+    ed.done = ed.cancelled = true;
+    if (this.waitEdit === ed) this.waitEdit = null;
+    if (ed.asked) {
+      this.change((b) => {
+        const tk = b.tasks.find((t) => t.id === ed.id);
+        if (!tk || JSON.stringify(tk.wait) !== ed.saved) return;
+        if (ed.was) tk.wait = ed.was;
+        else delete tk.wait;
+      }, cx);
+    }
+    this.focus.focus();
+  }
+
   // A key hint: a faint letter beside its control, not a box (a box reads as a key to press with it).
   // Hover and selection never change layout, only visibility: a hidden hint keeps its space.
   kbd(t, key, show = true) {
     return div().flex_none().text_size(10).text_color(alpha(t.dim, "b0")).when(!show, (el) => el.opacity(0)).child(key);
+  }
+
+  // What a card waits for, for how long and when to look again; a click edits it. Null when it says nothing.
+  waitLine(t, task, now, selected, due, here) {
+    const [why, day] = waitParts(this.board, task, now);
+    // In Waiting without a reason, the selected card hints at it. Always there (keeps the card's height).
+    const ask = !waitOf(task)?.for && task.column === waitingColumn(this.board)?.id;
+    if (!why && !day && !ask) return null;
+    return h_flex().id(`wait-${task.id}`).px(8).gap(6).items_start().text_size(11.5).cursor_pointer().tooltip("What it waits for, and when to check again (w)")
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => { cx.stop_propagation(); here(); this.startWait(task.id, cx); cx.notify(); })
+      .child(h_flex().flex_1().min_w(0).flex_wrap().gap(4)
+        .when(!!why, (el) => el.child(div().max_w_full().min_w(0).text_color(prose(t)).child(day ? `${why} ·` : why)))
+        .when(!!day, (el) => el.child(div().flex_none().text_color(due ? t.blocked : t.muted).when(due, (el) => el.font_semibold()).child(day)))
+        .when(ask, (el) => el.child(div().flex_none().text_color(alpha(t.dim, "b0")).when(!selected, (el) => el.opacity(0)).child(`${day ? "· " : ""}Waiting for… (w)`))))
+      .when(!ask, (el) => el.child(this.kbd(t, "w", selected)));
+  }
+
+  waitEditor(t, ed) {
+    const today = dayOf(Date.now());
+    const day = parseDay(ed.boxes[1].value(), today);
+    const weekday = day && ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][new Date(`${day}T12:00:00Z`).getUTCDay()];
+    // What the day typed so far means, or how to type one.
+    const hint = ed.error ?? (day ? `${weekday} ${dayText(day, today)} (${away(day, today)})` : "5 jan, fri, +3d");
+    return v_flex().gap(4).on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .child(this.field(t, ed.boxes[0]))
+      .child(this.field(t, ed.boxes[1]))
+      .child(h_flex().gap(8).items_center()
+        .child(div().flex_1().min_w(0).text_size(10.5).text_color(ed.error ? t.blocked : t.dim).child(hint))
+        .child(this.chip(t, `wcancel-${ed.id}`, "Cancel", false, (cx) => this.cancelWait(ed, cx)))
+        .child(this.chip(t, `wsave-${ed.id}`, "Save  ↵", true, (cx) => this.saveWait(cx, ed))));
   }
 
   card(t, col, item, i, now) {
@@ -1952,8 +2172,8 @@ export default class Board extends View {
     const hovered = this.hoverCard === item.id;
     // A click anywhere in the card (its buttons too) selects it, so the next key acts on the card you clicked.
     const here = () => { this.sel = { c: col.index, i }; this.follow = null; this.colMenu = null; if (this.cardMenu !== item.id) this.cardMenu = null; };
-    const base = v_flex().id(`card-${item.id}`).w_full().p(10).gap(6).rounded(8).border(1).bg(t.surface)
-      .border_color(selected ? t.accent : t.border)
+    const base = v_flex().id(`card-${item.id}`).w_full().rounded(8).border(1).bg(t.surface)
+      .border_color(selected ? t.accent : t.input)
       .when(lifted, (el) => el.opacity(0.35))
       .on_hover((h, cx) => { if (h) this.hoverCard = item.id; else if (this.hoverCard === item.id) this.hoverCard = null; cx.notify(); })
       .on_mouse_down("left", (e, cx) => {
@@ -1980,7 +2200,7 @@ export default class Board extends View {
     if (item.kind === "inbox") {
       const a = item.agent;
       const term = this.terms.get(a.address);
-      return base.border_color(selected ? t.accent : this.tone(t, a.status) ?? t.input).bg(t.background)
+      return base.border_color(selected ? t.accent : this.tone(t, a.status) ?? t.input).bg(t.background).p(10).gap(6)
         .child(this.rename?.kind === "inbox" && this.rename.id === a.address ? this.field(t, this.rename.state) : div().text_size(13).text_color(t.foreground).child(agentName(a)))
         .child(h_flex().gap(6).items_center().text_size(11).text_color(t.dim)
           .when(!!icon(a.program, 13, t.foreground), (el) => el.child(icon(a.program, 13, t.foreground)))
@@ -2001,7 +2221,10 @@ export default class Board extends View {
     const by = byLine(task.by, now);
     const links = taskLinks(task);
     const ed = this.notesEdit;
-    return base.when(attachHere, (el) => el.border_color(t.accent).bg(t.selected))
+    const due = isDue(this.board, task, dayOf(now));
+    const waits = this.waitEdit?.id === task.id ? this.waitEditor(t, this.waitEdit) : this.waitLine(t, task, now, hints, due, here);
+    // The title band: a stronger tint across the card's top, so each card starts with a header.
+    const band = div().w_full().px(10).py(7).rounded_t(7).bg(alpha(t.foreground, "12"))
       .child(this.rename?.kind === "task" && this.rename.id === task.id
         ? this.field(t, this.rename.state)
         : h_flex().gap(2).items_start()
@@ -2013,12 +2236,14 @@ export default class Board extends View {
           .child(div().id(`cmenu-${task.id}`).px(5).rounded(4).text_size(13).text_color(menuOpen ? t.foreground : t.dim).cursor_pointer().tooltip("More")
             .hover((s) => s.bg(t.hover).text_color(t.foreground))
             .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-            .on_click((_e, cx) => { cx.stop_propagation(); here(); this.cardMenu = menuOpen ? null : task.id; cx.notify(); }).child("⋯")))
+            .on_click((_e, cx) => { cx.stop_propagation(); here(); this.cardMenu = menuOpen ? null : task.id; cx.notify(); }).child("⋯")));
+    const body = v_flex().w_full().p(10).pt(8).gap(6)
       .when(menuOpen, (el) => el.child(this.menu(t, `cm-${task.id}`, [
         ["Archive  (x)", (cx) => this.shelve(task, cx)],
         ["Delete  (d)", () => this.ask(`Delete "${task.title}"?`, (cx) => this.shelve(task, cx, true)), true],
       ], () => { this.cardMenu = null; })))
       .when(links.length > 0, (el) => el.child(this.cardLinksRow(t, task, links, hovered, here)))
+      .when(!!waits, (el) => el.child(waits))
       // Notes: a faint box that is always there; a click edits it in place.
       .child(this.notesEdit?.id === task.id
         ? v_flex().gap(4).on_mouse_down("left", (_e, cx) => cx.stop_propagation())
@@ -2027,18 +2252,22 @@ export default class Board extends View {
             .child(div().flex_1().text_size(10.5).text_color(t.dim).child("⇧↵ new line"))
             .child(this.chip(t, `ncancel-${task.id}`, "Cancel", false, (cx) => this.cancelNotes(ed, cx)))
             .child(this.chip(t, `nsave-${task.id}`, "Save  ↵", true, (cx) => this.saveNotes(cx))))
-        : div().id(`notes-${task.id}`).px(8).py(5).rounded(6).border(1).border_color(hovered ? t.border : alpha(t.border, "00")).bg(alpha(t.background, "80"))
-          .text_size(12).text_color(task.notes ? t.muted : t.dim).cursor_pointer()
+        : div().id(`notes-${task.id}`).relative().px(8).py(5).rounded(6).border(1).border_color(hovered ? t.border : alpha(t.border, "00")).bg(alpha(t.background, "80"))
+          .text_size(12).text_color(task.notes ? prose(t) : t.dim).cursor_pointer()
           .hover((s) => s.border_color(t.input))
           .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
           .on_click((_e, cx) => { cx.stop_propagation(); here(); this.startNotes(task); cx.notify(); })
-          .child(h_flex().gap(6).items_start()
-            .child(div().flex_1().min_w(0).child(task.notes || "Add notes…"))
-            .child(this.kbd(t, "i", hints))))
+          .child(div().w_full().min_w(0).child(task.notes || "Add notes…"))
+          // In the corner, over the padding: the text keeps the whole width.
+          .child(div().absolute().top(2).right(3).child(this.kbd(t, "i", hints))))
       // What an agent last did to this card itself (its agents' own rows say what they are up to).
       .when(!!by, (el) => el.child(div().px(8).text_size(10.5).text_color(t.dim).child(by)))
       .when(shownRows.length > 0, (el) => el.child(v_flex().gap(4).children(shownRows.map((x, n) => this.agentRow(t, x.r, x.st, now, hovered, task.id, x.r.address === picked, n < 9 ? String(n + 1) : "", picked === x.r.address, hints && !picked, here, () => { this.focus.focus(); here(); this.pickAgent = n; })))))
       .when(launching, (el) => el.child(this.details(t, task)));
+    return base.relative().when(attachHere, (el) => el.border_color(t.accent).bg(t.selected))
+      .child(lift(t)).child(band).child(body)
+      // Due: a bar down the card's left side, beside whatever color its border has.
+      .when(due, (el) => el.child(div().absolute().top(8).bottom(8).left(-1).w(3).rounded(2).bg(t.blocked)));
   }
 
   // A small vertical menu: [label, action, danger?]; done runs after any pick.
@@ -2148,7 +2377,7 @@ export default class Board extends View {
     // from under the mouse, which moved the line, which moved the card back (it flickered).
     // Above the first card and below the last there's no gap (the scroll area would clip it): just inside.
     const line = (edge, inside) => div().absolute().left(0).right(0).h(2).rounded(1).bg(t.accent)
-      .when(edge === "top", (el) => el.top(inside ? 0 : -4)).when(edge === "bottom", (el) => el.bottom(inside ? 0 : -4));
+      .when(edge === "top", (el) => el.top(inside ? 0 : -(GAP + 2) / 2)).when(edge === "bottom", (el) => el.bottom(inside ? 0 : -(GAP + 2) / 2));
     const cards = [];
     const last = col.items.length - 1;
     col.items.forEach((item, i) => {
@@ -2159,7 +2388,7 @@ export default class Board extends View {
     });
     if (!col.items.length && (showLine(0) || showLine(Infinity))) cards.push(div().relative().h(2).w_full().child(line(null)));
     if (this.rename?.kind === "new" && this.rename.id === col.id) {
-      cards.unshift(v_flex().id(`draft-${col.id}`).on_size_change((size) => { this.cardH.set(`draft-${col.id}`, size.height / zoom()); }).p(10).rounded(8).border(1).border_color(t.accent).bg(t.surface)
+      cards.unshift(v_flex().id(`draft-${col.id}`).on_size_change((size) => { this.cardH.set(`draft-${col.id}`, size.height / zoom()); }).relative().p(10).rounded(8).border(1).border_color(t.accent).bg(t.surface).child(lift(t))
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .child(this.field(t, this.rename.state))
         .child(div().pt(4).text_size(11).text_color(t.dim).child("Enter to add · Esc to cancel")));
@@ -2209,7 +2438,7 @@ export default class Board extends View {
           cx.notify();
         })
         // Gaps between cards and below the last (a card's own move sets the target first).
-        .on_mouse_move((e, cx) => { if (!this.moveTracked && this.backOnBoard(e)) this.track(e, this.bodyOver(col), cx); })
+        .on_mouse_move((e, cx) => { if (!this.moveTracked && this.backOnBoard(e)) this.track(e, this.overAt(e.position) ?? this.bodyOver(col), cx); })
         .child(v_flex().id(`cc-${col.id}`).absolute().left(0).right(0).top(-Math.min(this.scrollY.get(col.id) ?? 0, this.maxY(col.id))).gap(GAP)
           .on_size_change((size, cx) => { this.contentH.set(col.id, size.height / zoom()); this.clampY(col.id, cx); })
           .children(cards)
@@ -2287,7 +2516,7 @@ export default class Board extends View {
   helpPanel(t) {
     const groups = [
       ["Move", [["h l", "columns"], ["j k", "cards"], ["g G", "first, last"], ["H L", "card to next column"], ["K J", "card up, down"], ["m", "move to column…"], ["space", "to Done"]]],
-      ["Tasks", [["n", "new"], ["e", "rename"], ["i", "notes"], ["p", "its links: open, take off"], ["x", "archive"], ["d", "delete (archived, gone in 30 days)"], ["X", "archive all of Done"], ["c", "column menu"]]],
+      ["Tasks", [["n", "new"], ["e", "rename"], ["i", "notes"], ["w", "waiting for, check again on"], ["p", "its links: open, take off"], ["x", "archive"], ["d", "delete (archived, gone in 30 days)"], ["X", "archive all of Done"], ["c", "column menu"]]],
       ["Agents", [["enter", "pick one of the task's agents"], ["1–9", "open agent (picked: its link)"], ["a", "launch an agent"], ["p", "picked: keep a link on the card"], ["x", "picked: off the task"], ["e", "Inbox: make it a task"], ["t", "Inbox: add to a task"]]],
       ["Board", [["/", "filter"], ["s S", "space chips"], ["esc", "clear filter"], ["u U", "undo, redo"], ["A", "archive view"], ["?", "close"]]],
     ];
@@ -2323,6 +2552,26 @@ export default class Board extends View {
           .child(div().max_w(180).truncate().text_size(12).text_color(t.foreground).child(label))
           .child(this.status(t, a.status, this.cache.info(term)?.waitingFor) ?? div())
           .child(this.cacheBadge(t, term, now) ?? div());
+      }));
+  }
+
+  // "Check now": the cards whose day has come, oldest first. A click goes to the card. Null when there are none.
+  checkNow(t, now) {
+    const due = this.due(now);
+    if (!due.length) return null;
+    return h_flex().id("checknow").flex_none().h(34).px(14).gap(8).items_center().border_b(1).border_color(t.border).bg(t.chrome).overflow_hidden()
+      .child(div().flex_none().text_size(11).text_color(t.dim).child("Check now"))
+      .children(due.map((task) => {
+        const [why, day] = waitParts(this.board, task, now);
+        const sp = src.spaces().find((x) => x.id === task.space);
+        return h_flex().id(`cn-${task.id}`).flex_none().h(24).px(7).gap(6).items_center().rounded(6).cursor_pointer()
+          .bg(alpha(t.foreground, "0a")).hover((el) => el.bg(t.hover))
+          .tooltip([why, day].filter(Boolean).join(" · "))
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => { cx.stop_propagation(); this.showCard(task, cx); })
+          .when(!!sp, (el) => el.child(spaceTile(t, sp, 13)))
+          .child(div().max_w(180).truncate().text_size(12).text_color(t.foreground).child(task.title))
+          .child(div().flex_none().text_size(10.5).text_color(t.blocked).child(day));
       }));
   }
 
@@ -2404,6 +2653,10 @@ export default class Board extends View {
     if (this.open && !this.follow && (!this.task(this.open) || cols[this.sel.c]?.items[this.sel.i]?.id !== this.open)) { this.open = null; this.launch = null; }
     // A text box whose task went away (archived elsewhere, an older backup restored) closes.
     if (this.notesEdit && !this.task(this.notesEdit.id)) { this.notesEdit.done = true; this.notesEdit = null; this.wakeFocus?.(); }
+    if (this.waitEdit) {
+      if (this.task(this.waitEdit.id)) this.waitEdit.coming = false;
+      else if (!this.waitEdit.coming) { if (this.waitTyped(this.waitEdit)) this.keepWait(this.waitEdit); this.waitEdit.done = true; this.waitEdit = null; this.wakeFocus?.(); }
+    }
     if (this.rename?.kind === "task" && !this.task(this.rename.id)) { this.rename.done = true; this.rename = null; this.wakeFocus?.(); }
     // A text box that held the keyboard and is gone now (its card closed, say): the board takes the keyboard.
     if (this.inputs.size) {
@@ -2428,7 +2681,7 @@ export default class Board extends View {
     }
     const ghost = this.drag && this.press && this.mouse && this.origin
       ? div().absolute().left((this.mouse.x - this.origin.x - this.press.dx) / zoom()).top((this.mouse.y - this.origin.y - this.press.dy) / zoom()).w(COL_W - 8)
-        .p(10).rounded(8).border(1).border_color(t.accent).bg(t.surface).opacity(0.9).text_size(13).text_color(t.foreground).child(this.press.title)
+        .p(10).rounded(8).border(1).border_color(t.accent).bg(t.surface).opacity(0.9).text_size(13).text_color(t.foreground).child(lift(t)).child(this.press.title)
       : null;
     const s = this.store;
     return v_flex().id("root").size_full().relative().bg(t.canvas).text_color(t.foreground)
@@ -2472,9 +2725,10 @@ export default class Board extends View {
         .child(this.chip(t, "new-task", "+ Task", false, (cx) => this.addTask(this.board.columns[0]?.id, cx)))
         .child(this.chip(t, "keys", "?", this.bar?.kind === "help", () => { this.bar = this.bar?.kind === "help" ? null : { kind: "help" }; }))
         .child(inOverlay
-          ? this.chip(t, "close", "Close", false, () => { this.closePopup(); })
+          ? this.chip(t, "close", "Close", false, () => { this.closePopup(true); })
           : find(layout(), "corral-view") ? this.chip(t, "back", "← Terminals", false, () => flip("main")) : div()))
       .when(!!this.nextUp(t, now), (el) => el.child(this.nextUp(t, now)))
+      .when(!!this.checkNow(t, now), (el) => el.child(this.checkNow(t, now)))
       .when(!this.archiveView && !!this.spaceChips(t), (el) => el.child(this.spaceChips(t)))
       .when(!!s.error || s.readOnly, (el) => el.child(div().px(14).py(6).bg(alpha(t.blocked, "22")).text_size(12).text_color(t.blocked)
         .child(s.error ?? "This board was made by a newer Corral Board; it is shown read-only.")))

@@ -5,7 +5,8 @@ import { promises as fs } from "node:fs";
 import { world } from "herdr";
 import { text as said, handlers } from "gpui-kit";
 import { boxes } from "gpui-base";
-import { Store, mergeNotes, emptyBoard, DIR, FILE, LOCK, BACKUPS } from "./mod/store.js";
+import { Store, mergeNotes, emptyBoard, oldBackups, DIR, FILE, LOCK, BACKUPS } from "./mod/store.js";
+import { away, parseDay, dayOf } from "./mod/wait.js";
 import Board from "./mod/main.js";
 
 // Each of SHARDS processes runs every SHARDS-th test (test_corral.py starts them all, each with its own folder).
@@ -143,6 +144,19 @@ test("the backup is made once the lock is let go", async () => {
   world.beforeWrite = async (p) => { if (p.startsWith(BACKUPS())) during = await locked(); };
   await s.change((b) => { b.tasks[0].title = "x"; });
   assert.equal(during, null);
+});
+
+test("backups: the newest 50 stay, and the first of each of the last 30 days", async () => {
+  const s = await fresh(task("a"));
+  const days = Array.from({ length: 40 }, (_x, i) => `board-${new Date(Date.UTC(2020, 0, 1 + i, 12)).toISOString().replace(/[:.]/g, "-")}.json`);
+  const burst = Array.from({ length: 60 }, (_x, i) => `board-2020-03-01T00-00-00-${String(i).padStart(3, "0")}Z.json`);
+  assert.deepEqual(oldBackups([...burst, "mine.json", "", ...days]), [...days.slice(0, 11), ...burst.slice(1, 10)]);
+  await fs.mkdir(BACKUPS(), { recursive: true });
+  for (const f of [...days, ...burst, "mine.json"]) await fs.writeFile(`${BACKUPS()}/${f}`, "");
+  await s.change((b) => { b.tasks[0].title = "x"; });
+  const names = (await fs.readdir(BACKUPS())).sort();
+  assert.ok(names.includes("mine.json"));
+  assert.deepEqual(names.filter((f) => f.startsWith("board-")).slice(0, -1), [...days.slice(-28), burst[0], ...burst.slice(-49)]);
 });
 
 test("closing lets the lock go and writes nothing more", async () => {
@@ -326,7 +340,7 @@ test("undoing an agent's change says so", async () => {
   const { v, cx, says } = await board(task("a"));
   await outside((b) => { b.tasks[0].column = "doing"; b.tasks[0].by = by(); });
   await v.store.load();
-  v.undo(cx); await sleep(150);
+  v.undo(cx); await idle(v);
   assert.ok(says().includes("Undid t4's change to a"));
   assert.equal((await disk()).tasks[0].column, "todo");
 });
@@ -741,6 +755,7 @@ const views = {
   asking: (v) => { v.ask("Sure?", () => {}, { never: true }); v.alert = "x"; },
   archive: (v) => { v.archiveView = { i: 0 }; },
   naming: (v) => { v.startRename("task", "a", "a"); },
+  waiting: (v, cx) => { v.startWait("a", cx); v.waitEdit.boxes[1].set_value("today"); v.board.tasks[1].column = "todo"; v.board.tasks[1].wait = { for: "x", since: 1, until: "2020-01-01" }; },
 };
 
 test("no handler uses its event's cx after it returned", async () => {
@@ -768,7 +783,7 @@ test("no handler uses its event's cx after it returned", async () => {
       await idle(v);
     }
   }
-  for (const k of ["a", "enter", "p", "x", "d", "u", "U", "n", "e", "i", "m", "space", "t", "c", "A", "X", "s", "?", "/", "1", "L", "J", "escape"]) for (const more of [[], ["enter"], ["y"], ["1"], ["r"]]) {
+  for (const k of ["a", "enter", "p", "x", "d", "u", "U", "n", "e", "i", "m", "space", "t", "c", "w", "A", "X", "s", "?", "/", "1", "L", "J", "escape"]) for (const more of [[], ["enter"], ["y"], ["1"], ["r"]]) {
     const { v, cx } = await busyBoard();
     v.sel = { c: 1, i: 0 };
     for (const x of [k, ...more]) { v.render(cx); fire(cx, (ev) => v.key({ keystroke: x }, ev)); }
@@ -916,4 +931,257 @@ test("one GitHub PR, however it is written, is one link", async () => {
   v.sel = { c: 1, i: 0 }; v.render(cx);
   key(v, cx, "enter", "p", "1"); await settled(); // it is on the card: taken off
   assert.equal((await disk()).tasks[0].links, undefined);
+});
+
+// ---- what a card waits for ----
+
+const DAY = 86400000;
+const waitOn = async (id = "a") => (await disk()).tasks.find((t) => t.id === id).wait;
+const onDay = (n) => parseDay(`+${n}d`, dayOf(Date.now()));
+const type = (v, why, day) => { if (why != null) v.waitEdit.boxes[0].set_value(why); if (day != null) v.waitEdit.boxes[1].set_value(day); };
+const until = (n) => ({ for: "", since: 1, until: n });
+
+test("a card says what it waits for; a malformed wait is as none, and stays", async () => {
+  const long = Date.now() - 12 * DAY - 1000;
+  const { v, cx, says, settled } = await board(task("a", { column: "others", wait: { for: "Ana: PR 12", since: long, until: onDay(1) } }),
+    task("b", { wait: 5 }), task("c", { wait: { for: 7, until: "2026-02-31" } }), task("d", { wait: "x" }), task("e", { wait: [] }));
+  assert.match(says(), /Ana: PR 12 · waiting 12d ·\|check \d+ \w+ \(tomorrow\)/);
+  assert.deepEqual(["2026-12-22", "2026-12-23", "2027-01-08", "2026-12-21", "2026-12-20"].map((d) => away(d, "2026-12-22")), ["today", "tomorrow", "in 17d", "yesterday", "2d ago"]);
+  assert.ok(!says().includes("Check now"));
+  v.change((b) => { b.tasks[1].title = "B"; }, cx); await settled();
+  assert.deepEqual([await waitOn("b"), await waitOn("c")], [5, { for: 7, until: "2026-02-31" }]);
+});
+
+test("Check now: the due cards, oldest first; not in Done, and over at midnight", async () => {
+  const { v, cx, says } = await board(task("a", { wait: until(onDay(0)) }), task("b", { column: "others", wait: until("2020-01-05") }), task("c", { column: "done", wait: until("2020-01-01") }), task("d", { wait: until(onDay(1)) }));
+  assert.match(says(), /Check now\|\|?b\|check was 5 Jan 2020 \(\d+d ago\)\|a\|due today/);
+  const now = Date.now();
+  assert.deepEqual(v.due(now + DAY).map((t) => t.id), ["b", "a", "d"]);
+  v.filter = "zzz"; v.spaceFilter = "s9"; v.archiveView = { i: 0 };
+  v.showCard(v.task("b"), cx); v.render(cx);
+  assert.deepEqual([v.filter, v.spaceFilter, v.archiveView, v.cols[v.sel.c].items[v.sel.i].id, v.task("b").column], ["", null, null, "b", "others"]);
+  v.filter = "b";
+  v.showCard(v.task("b"), cx);
+  assert.equal(v.filter, "b"); // it doesn't hide the card
+});
+
+test("w edits it: Enter saves, a new date keeps since, empty boxes take it off; each is an undo step", async () => {
+  const { v, cx, says, settled } = await board(task("a"));
+  v.sel = { c: 1, i: 0 };
+  key(v, cx, "w"); type(v, " Ana:  logo ", "+3d"); v.waitEdit.boxes[0].emit("submit", {}, cx); await settled();
+  const first = await waitOn();
+  assert.deepEqual([first.for, first.until], ["Ana: logo", onDay(3)]);
+  assert.equal((await disk()).tasks[0].updated, 1);
+  assert.ok(says().includes("Ana: logo"));
+  await sleep(5);
+  key(v, cx, "w"); type(v, null, "tomorrow"); v.saveWait(cx); await settled();
+  assert.deepEqual(await waitOn(), { ...first, until: onDay(1) });
+  key(v, cx, "w"); type(v, "Ben", null); v.saveWait(cx); await settled();
+  assert.ok((await waitOn()).since > first.since);
+  key(v, cx, "w"); type(v, "", ""); v.saveWait(cx); await settled();
+  assert.equal(await waitOn(), undefined);
+  assert.equal(v.store.history.length, 4);
+  await v.store.undo();
+  assert.equal((await waitOn()).for, "Ben");
+  assert.deepEqual((await log()).map(({ what, from, to }) => [what, from, to]), [["wait_set", undefined, onDay(3)], ["wait_changed", onDay(3), onDay(1)], ["wait_changed", undefined, undefined], ["wait_cleared", undefined, undefined], ["wait_set", undefined, onDay(1)]]);
+  assert.doesNotMatch(JSON.stringify(await log()), /Ana|Ben|logo/);
+});
+
+test("a date that can't be read keeps the box open and says so; esc asks before typed text goes", async () => {
+  const { v, cx, says, settled } = await board(task("a"), task("b"));
+  v.startWait("a", cx); type(v, "x", "someday"); v.saveWait(cx);
+  assert.ok(says().includes("Can't read \"someday\""));
+  const ed = v.waitEdit;
+  v.startWait("b", cx); // another card's: the text is kept
+  assert.ok(says().includes("your text is kept"));
+  v.cancelWait(v.waitEdit, cx);
+  v.startWait("a", cx);
+  assert.notEqual(v.waitEdit, ed);
+  assert.deepEqual(v.waitEdit.boxes.map((s) => s.value()), ["x", "someday"]);
+  v.waitEdit.boxes[1].emit("focus", {}, cx);
+  key(v, cx, "escape");
+  assert.ok(says().includes("Discard what you typed?"));
+  v.inputs.clear(); // the board has the keyboard for the answer
+  key(v, cx, "n"); assert.ok(v.waitEdit);
+  key(v, cx, "escape", "y"); assert.equal(v.waitEdit, null);
+  v.startWait("a", cx); key(v, cx, "escape"); assert.equal(v.waitEdit, null); // nothing typed
+  await settled();
+  assert.equal(await waitOn(), undefined);
+});
+
+test("going from one box to the other saves nothing; clicking away saves", async () => {
+  const { v, cx } = await board(task("a"));
+  v.startWait("a", cx);
+  const [why, day] = v.waitEdit.boxes;
+  why.emit("focus", {}, cx); type(v, "x", null);
+  key(v, cx, "down"); assert.equal(v.lastBox, day);
+  why.emit("blur", {}, cx); day.emit("focus", {}, cx); await idle(v);
+  key(v, cx, "up"); assert.equal(v.lastBox, why);
+  assert.ok(v.waitEdit);
+  day.emit("blur", {}, cx);
+  assert.equal(v.working, 1); // closing the popup would wait
+  await idle(v);
+  assert.equal(v.waitEdit, null);
+  assert.equal((await waitOn()).for, "x");
+});
+
+test("what couldn't be saved is back in the boxes; what an agent set meanwhile stays", async () => {
+  const { v, cx, says, settled } = await board(task("a"));
+  await fs.symlink(`other:${Date.now() + 5000}:x`, LOCK());
+  v.startWait("a", cx); type(v, "x", "+2d"); v.saveWait(cx); await settled();
+  assert.ok(says().includes("your text is kept"));
+  await free();
+  await outside((b) => { b.tasks[0].wait = { for: "agent", since: 5, until: "2030-01-01" }; });
+  await v.store.load();
+  v.startWait("a", cx);
+  assert.deepEqual(v.waitEdit.boxes.map((s) => s.value()), ["x", "+2d"]);
+  type(v, null, ""); v.saveWait(cx); await settled();
+  const w = await waitOn();
+  assert.deepEqual([w.for, w.until], ["x", "2030-01-01"]);
+});
+
+test("cancelling a wait that was saved already puts the old one back", async () => {
+  const old = { for: "old", since: 5, until: null };
+  const { v, cx, settled } = await board(task("a", { wait: old }));
+  v.startWait("a", cx); const ed = v.waitEdit; type(v, "new", null);
+  v.saveWait(cx); v.cancelWait(ed, cx); await settled();
+  assert.deepEqual(await waitOn(), old);
+});
+
+test("into Waiting by m or by drag asks what for, H and L don't; out of it, or to Done, the wait goes", async () => {
+  const w = { for: "x", since: 5, until: "2030-01-01" };
+  const { v, cx, says, settled } = await board(task("a"), task("b", { wait: w }), task("c", { column: "others", wait: w }));
+  const at = async (id) => { const t = (await disk()).tasks.find((x) => x.id === id); return [t.column, t.wait?.for]; };
+  v.sel = { c: 1, i: 0 };
+  key(v, cx, "m", "3");
+  assert.equal(v.waitEdit.id, "a");
+  type(v, "typed at once", null); v.saveWait(cx); await settled(); await idle(v);
+  assert.deepEqual(await at("a"), ["others", "typed at once"]);
+  const drop = (id, col) => { v.render(cx); v.press = { kind: "task", id }; v.over = { col, index: 0 }; v.drop(cx); v.press = v.over = null; };
+  drop("b", "doing"); await idle(v);
+  assert.equal(v.waitEdit, null);
+  assert.deepEqual(await at("b"), ["doing", "x"]); // a deadline goes along
+  drop("b", "others"); await idle(v);
+  assert.deepEqual(v.waitEdit.boxes.map((s) => s.value()), ["x", "2030-01-01"]);
+  v.saveWait(cx);
+  drop("c", "others"); await idle(v); // within the column
+  assert.equal(v.waitEdit, null);
+  drop("c", "parked"); await idle(v);
+  assert.deepEqual(await at("c"), ["parked", undefined]);
+  await v.store.undo();
+  assert.deepEqual((await disk()).tasks.find((t) => t.id === "c").wait, w);
+  v.follow = { id: "c", c: 3 };
+  key(v, cx, "H"); await idle(v);
+  assert.deepEqual(await at("c"), ["doing", undefined]);
+  key(v, cx, "L"); await idle(v);
+  assert.deepEqual([...await at("c"), v.waitEdit], ["others", undefined, null]);
+  assert.ok(says().includes("Waiting for… (w)"));
+  await v.store.change((b) => { b.tasks.find((t) => t.id === "a").wait = w; v.place(b, "a", "done", Infinity); });
+  assert.deepEqual(await at("a"), ["done", undefined]);
+});
+
+test("a move into Waiting that fails closes its box and keeps the text; an Inbox agent gets one too", async () => {
+  const { v, cx } = await board(task("a"));
+  world.agents = [{ address: "t1", app: "claude-code", title: "agent" }];
+  world.terminals = [live("t1", null)];
+  v.render(cx);
+  await busy();
+  v.sel = { c: 1, i: 0 };
+  key(v, cx, "m", "3"); type(v, "Ana", null);
+  await idle(v);
+  assert.equal(v.waitEdit, null);
+  await free();
+  v.startWait("a", cx);
+  assert.equal(v.waitEdit.boxes[0].value(), "Ana");
+  v.cancelWait(v.waitEdit, cx);
+  v.follow = null; v.sel = { c: 0, i: 0 };
+  key(v, cx, "m", "3");
+  v.render(cx); assert.ok(v.waitEdit); // its card isn't there yet
+  type(v, "Ben", null); v.saveWait(cx); await idle(v);
+  const made = (await disk()).tasks.find((t) => t.title === "agent");
+  assert.deepEqual([made.column, made.wait.for], ["others", "Ben"]);
+});
+
+test("an Inbox agent's wait that couldn't be saved is back under w", async () => {
+  const { v, cx } = await board(task("a"));
+  world.agents = [{ address: "t1", app: "claude-code", title: "agent" }];
+  world.terminals = [live("t1", null)];
+  v.render(cx);
+  v.sel = { c: 0, i: 0 };
+  key(v, cx, "m", "3");
+  const { id } = v.waitEdit;
+  await idle(v); v.render(cx);
+  assert.ok(v.task(id));
+  await busy();
+  type(v, "Ben", null); v.saveWait(cx); await idle(v);
+  await free();
+  v.startWait(id, cx);
+  assert.equal(v.waitEdit.boxes[0].value(), "Ben");
+});
+
+test("a date that can't be read isn't lost with the popup: Close stays open, going to an agent tells", async () => {
+  const { v, cx } = await board(task("a"));
+  world.overlay = "o1";
+  v.startWait("a", cx); type(v, "Ana", "next week"); v.saveWait(cx);
+  await v.closePopup(true);
+  assert.deepEqual([world.closed, world.notes.length, !!v.waitEdit], [[], 0, true]);
+  await v.closePopup();
+  assert.deepEqual(world.closed, ["o1"]);
+  assert.match(world.notes[0].body, /next week/);
+});
+
+test("a card that goes to Done, or away, while its wait is edited", async () => {
+  const { v, cx, says } = await board(task("a", { column: "others" }), task("b"));
+  v.startWait("a", cx); type(v, "Ana", "+2d");
+  await outside((b) => { b.tasks[0].column = "done"; });
+  await v.store.load();
+  v.saveWait(cx); await idle(v);
+  assert.equal((await disk()).tasks.find((t) => t.id === "a").wait, undefined);
+  assert.ok(says().includes("went to Done meanwhile"));
+  v.startWait("b", cx); type(v, "Ben", "someday"); v.saveWait(cx);
+  v.shelve(v.task("b"), cx); await idle(v); v.render(cx);
+  assert.equal(v.waitEdit, null);
+  v.undo(cx); await idle(v); v.render(cx);
+  v.startWait("b", cx);
+  assert.deepEqual(v.waitEdit.boxes.map((x) => x.value()), ["Ben", "someday"]);
+});
+
+test("closing the board during a save lets the lock go", async () => {
+  const { v, cx } = await board(task("a"));
+  let go;
+  const held = new Promise((r) => { go = r; });
+  const writing = new Promise((r) => { world.beforeWrite = async (p) => { if (p === FILE()) { r(); await held; } }; });
+  v.change((b) => { b.tasks[0].title = "x"; }, cx);
+  await writing;
+  assert.ok(await locked());
+  await v.close();
+  assert.equal(await locked(), null);
+  assert.equal(v.closed, true);
+  world.beforeWrite = null; go(); await idle(v);
+});
+
+test("coming into a gap from the side drops there, not at the end", async () => {
+  const { v } = await board(task("a"), task("b"), task("c"));
+  const col = v.cols[1];
+  for (const x of ["a", "b", "c"]) v.cardH.set(x, 100);
+  v.bodyH.set(col.id, 600);
+  v.viewBox = { x: 0, y: 0, width: 2000, height: 1000 };
+  v.press = { kind: "task", id: "z" };
+  const at = (y) => v.overAt({ x: 10 + 290 + 50, y: 42 + y });
+  v.over = null;
+  assert.deepEqual(at(107), { col: "todo", index: 1 });
+  assert.deepEqual(at(500), { col: "todo", index: 3 });
+  v.over = { col: "todo", index: 2 }; // from a card beside the gap: its spot holds
+  assert.deepEqual(at(107), { col: "todo", index: 2 });
+});
+
+test("the filter finds a card by what it waits for; a wait changed elsewhere is an undo step", async () => {
+  const { v, cx } = await board(task("a", { wait: { for: "Ana", since: 1, until: null } }), task("b"));
+  v.filter = "ana"; v.render(cx);
+  assert.deepEqual(v.cols[1].items.map((x) => x.id), ["a"]);
+  await outside((b) => { b.tasks[1].wait = { for: "x", since: 1, until: null }; });
+  await v.store.load();
+  assert.equal(v.store.history.length, 1);
+  await v.store.undo();
+  assert.equal(await waitOn("b"), undefined);
 });

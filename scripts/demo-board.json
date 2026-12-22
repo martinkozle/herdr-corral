@@ -124,7 +124,7 @@
    {
     "id": "t-pg",
     "title": "Upgrade Postgres to 17",
-    "notes": "Waiting on the DBA team for a maintenance window.",
+    "notes": "Needs about an hour of downtime.",
     "column": "others",
     "space": "s-infra",
     "created": 1793604893746,
@@ -137,7 +137,12 @@
       "space": "s-infra",
       "started": 1793705693746
      }
-    ]
+    ],
+    "wait": {
+     "for": "DBA team: a maintenance window",
+     "days": 6,
+     "in": 3
+    }
    },
    {
     "id": "t-rel",
@@ -155,7 +160,12 @@
       "space": "s-web",
       "started": 1793705693746
      }
-    ]
+    ],
+    "wait": {
+     "for": "Release build",
+     "days": 1,
+     "in": 0
+    }
    },
    {
     "id": "t-vec",

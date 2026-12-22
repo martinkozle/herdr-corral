@@ -7,6 +7,7 @@ board, terminal or window is touched. The parts that run the board's own JavaScr
 import collections
 import concurrent.futures
 import contextlib
+import datetime
 import io
 import json
 import os
@@ -432,15 +433,19 @@ class Writing(Case):
     def test_backups(self):
         folder = os.path.join(self.dir, "backups")
         os.makedirs(folder)
-        for i in range(60):
-            with open(os.path.join(folder, "board-2020-01-01T00-00-00-%03dZ.json" % i), "w"):
+        # A save a day for 40 days, then a burst of 60 on one more day.
+        days = ["board-%sT12-00-00-000Z.json" % (datetime.date(2020, 1, 1) + datetime.timedelta(days=i)) for i in range(40)]
+        burst = ["board-2020-03-01T00-00-00-%03dZ.json" % i for i in range(60)]
+        for name in days + burst:
+            with open(os.path.join(folder, name), "w"):
                 pass
         with open(os.path.join(folder, "mine.json"), "w"):
             pass
         before = self.text()
         self.ok("note", "t-1", "x")
         names = sorted(f for f in os.listdir(folder) if f.startswith("board-"))
-        self.assertEqual(len(names), 50)
+        # The newest 50 (this save and 49 of the burst), and the first of each of the last 30 days: today, the burst's, 28 more.
+        self.assertEqual(names[:-1], days[-28:] + burst[:1] + burst[-49:])
         self.assertIn("mine.json", os.listdir(folder))
         self.assertRegex(names[-1], r"^board-20\d\d-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z\.json$")
         with open(os.path.join(folder, names[-1]), encoding="utf-8") as f:
@@ -637,6 +642,108 @@ class Cards(Case):
         self.world(**self.state)
         self.ok("start", "t-1", "Go", "--space", "api")
         self.assertEqual(json.loads(self.calls("herdr-app", "do")[-1][3])["task"], "Go")
+
+
+class Waiting(Case):
+    def setUp(self):
+        super().setUp()
+        self.columns = [{"id": "todo", "name": "To do"}, {"id": "others", "name": "Waiting on others"}, {"id": "build", "name": "Waiting"}, {"id": "done", "name": "Done"}]
+        self.board(columns=self.columns, tasks=[task("t-1", "a"), task("t-2", "b", "others"), task("t-3", "c", "done")])
+        self.day = lambda n: (datetime.date.today() + datetime.timedelta(days=n)).isoformat()
+
+    def test_wait(self):
+        out = self.ok("wait", "t-1", " Ana:\n logo ", "--until", "+3d")
+        self.assertEqual((out["changed"], out["in_waiting"], out["task"]["due"]), (True, False, False))
+        first = self.task("t-1")["wait"]
+        self.assertEqual((first["for"], first["until"], out["task"]["wait"]), ("Ana: logo", self.day(3), first))
+        self.assertEqual((self.task("t-1")["by"]["what"], self.task("t-1")["updated"], self.task("t-1")["column"]), ("set what it waits for", 1, "todo"))
+        self.assertIn("not in Waiting; this didn't move it", self.run_cli("wait", "t-1", "--until", "today").stdout)
+        self.assertEqual(self.task("t-1")["wait"], {**first, "until": self.day(0)})
+        self.assertEqual(self.task("t-1")["by"]["what"], "set when to check it")
+        before = self.text()
+        self.assertFalse(self.ok("wait", "t-1", "Ana: logo")["changed"])
+        self.assertEqual(self.text(), before)
+        self.ok("wait", "t-1", "--until", "tomorrow", "Ben")  # options first
+        self.assertEqual((self.task("t-1")["wait"]["for"], self.task("t-1")["wait"]["until"]), ("Ben", self.day(1)))
+        self.ok("wait", "t-1", "--until", "none")
+        self.assertEqual((self.task("t-1")["wait"]["for"], self.task("t-1")["wait"]["until"]), ("Ben", None))
+        self.ok("wait", "t-1", "--clear")
+        self.assertNotIn("wait", self.task("t-1"))
+        self.assertNotIn("not in Waiting", self.run_cli("wait", "t-2", "x").stdout)
+        for args in ([], ["--clear", "x"], ["--clear", "--until", "today"], ["--until", "someday"], [" "]):
+            self.fails("usage", "wait", "t-1", *args, code=2)
+
+    def test_the_log_never_has_the_reason(self):
+        self.ok("wait", "t-1", "secret", "--until", "2030-01-05")
+        self.ok("wait", "t-1", "secret two", "--until", "none")
+        self.ok("wait", "t-1", "--clear")
+        self.assertEqual([(e["what"], e.get("from"), e.get("to"), e["by"]["address"]) for e in self.log()],
+                         [("wait_set", None, "2030-01-05", "t4"), ("wait_changed", "2030-01-05", None, "t4"), ("wait_cleared", None, None, "t4")])
+        self.assertNotIn("secret", json.dumps(self.log()))
+        out = self.run_cli("log").stdout
+        for line in ("wait set, check 2030-01-05", "wait changed, date taken off (was 2030-01-05)", "wait cleared"):
+            self.assertIn(line, out)
+
+    def test_move(self):
+        self.ok("move", "t-1", "others", "--for", "Ana", "--until", "2030-01-05")
+        self.assertEqual((self.task("t-1")["column"], self.task("t-1")["wait"]["for"], self.task("t-1")["by"]["what"]), ("others", "Ana", "moved from To do"))
+        self.assertFalse(self.ok("move", "t-1", "others", "--for", "Ben")["moved"])
+        self.assertEqual((self.task("t-1")["wait"]["for"], self.task("t-1")["wait"]["until"]), ("Ben", "2030-01-05"))
+        for args in (["todo", "--for", "x"], ["build", "--until", "today"], ["others", "--until", "someday"]):
+            self.fails("usage", "move", "t-1", *args, code=2)
+        self.ok("move", "t-1", "build")  # the one with the id counts, not the one with the name
+        self.assertNotIn("wait", self.task("t-1"))
+        self.ok("wait", "t-1", "--until", "today")
+        self.ok("move", "t-1", "todo")
+        self.assertEqual(self.task("t-1")["wait"]["until"], self.day(0))
+        self.ok("move", "t-1", "done")
+        self.assertNotIn("wait", self.task("t-1"))
+
+    def test_a_column_named_waiting_counts_and_a_board_may_have_none(self):
+        self.board(columns=[self.columns[0], {"id": "w", "name": " WAITING "}], tasks=[task("t-1", "a")])
+        self.ok("move", "t-1", "w", "--for", "x")
+        self.board(tasks=[task("t-1", "a")])
+        self.fails("usage", "move", "t-1", "doing", "--for", "x", code=2)
+        self.assertFalse(self.ok("wait", "t-1", "x")["in_waiting"])
+
+    def test_due(self):
+        wait = lambda until, why="": {"for": why, "since": int(time.time() * 1000) - 12 * 86400000 - 1000, "until": until}
+        self.board(columns=self.columns, archive=[task("t-9", "z", archived=1, wait=wait("2020-01-01"))], tasks=[
+            task("t-1", "a", wait=wait(self.day(0))), task("t-2", "b", "others", wait=wait("2020-01-03", "Ana")), task("t-3", "c", "done", wait=wait("2020-01-01")),
+            task("t-4", "d", wait=wait(self.day(1))), task("t-5", "e", wait={"for": 5, "until": "2020-02-31"}), task("t-6", "f", wait=3)])
+        self.assertEqual([(t["id"], t["due"], t["column_name"]) for t in self.ok("ls", "--due")["due"]], [("t-2", True, "Waiting on others"), ("t-1", True, "To do")])
+        self.assertEqual([t["id"] for t in self.ok("ls", "--due", "--column", "todo")["due"]], ["t-1"])
+        out = self.run_cli("ls", "--due").stdout
+        self.assertRegex(out, r"waits for Ana · waiting 12d · check was 3 Jan 2020 \(\d+d ago\)  \(due\)")
+        self.assertIn("due today  (due)", out)
+        self.assertEqual([(t["id"], t["due"], bool(t["wait"])) for c in self.ok("ls")["columns"] for t in c["tasks"]],
+                         [("t-1", True, True), ("t-4", False, True), ("t-5", False, False), ("t-6", False, False), ("t-2", True, True), ("t-3", False, True)])
+        self.assertFalse(self.ok("ls", "--archive")["archive"][0]["due"])
+        self.fails("usage", "ls", "--archive", "--due", code=2)
+        self.assertIn("Waits for: Ana · waiting 12d", self.run_cli("show", "t-2").stdout)
+        self.assertIn("Date: due today", self.run_cli("show", "t-1").stdout)
+        self.assertIsNone(self.ok("show", "t-6")["task"]["wait"])
+        self.board(tasks=[task("t-1", "a")])
+        self.assertIn("No card is due", self.run_cli("ls", "--due").stdout)
+
+    def test_changes(self):
+        self.ok("changes", "--as", "x")
+        # As a reader from before there were waits left it.
+        folder = os.path.join(self.dir, "readers")
+        path = os.path.join(folder, os.listdir(folder)[0])
+        with open(path) as f:
+            saved = json.load(f)
+        for t in saved["board"]["tasks"].values():
+            del t["wait"]
+        with open(path, "w") as f:
+            json.dump(saved, f)
+        self.ok("wait", "t-1", "Ana", "--until", "2030-01-05")
+        out = self.run_cli("changes", "--as", "x").stdout
+        self.assertIn("wait set: Ana, check 2030-01-05  (Claude Code (t4))", out)
+        self.assertNotIn("t-2", out)
+        self.ok("wait", "t-1", "Ben", "--until", "2030-01-06")
+        self.assertIn("wait changed: Ben, check 2030-01-06 (was 2030-01-05)", self.run_cli("changes", "--as", "x").stdout)
+        self.assertIn("Nothing changed", self.run_cli("changes", "--as", "x").stdout)
 
 
 class Resuming(Case):
@@ -1125,6 +1232,8 @@ class TheBoardsOwnCode(Case):
                   made(lambda b, t: (t["a"].update(column="y", title="AA", notes="new", links=["https://l.x/2", "https://l.x/3", 5, "nope"], agents=[{**a, "address": "t9"}, {"address": "t3"}]), t["d"].update(notes="n\nm"))),
                   made(lambda b, t: (b["tasks"].append(b["archive"].pop(0)), b["tasks"].pop(1), t["d"].update(notes="other"))),
                   made(lambda b, t: (b["archive"].append({**b["tasks"].pop(0), "archived": 2, "deleted": 2}), b["archive"].append({**b["tasks"].pop(0), "archived": 2}))),
+                  made(lambda b, t: (t["a"].update(wait={"for": " W\n x", "since": 1, "until": "2027-01-05"}), t["b"].update(wait={"for": "", "until": "2027-01-05"}), t["c"].update(wait=7))),
+                  made(lambda b, t: (t["a"].update(wait={"for": "W x", "since": 2, "until": None}), t["b"].update(wait={"for": "y", "until": "2027-01-05"}))),
                   made(lambda b, t: b.update(columns=[{"id": "z", "name": "ZZ"}, {"id": "x", "name": "X"}, {"id": "w", "name": "W"}]))]
         js = """import { snapshot, differences } from "./mod/store.js"; import { tidyUrl, linkLabel, linkKey } from "./mod/cache.js";
             import { readFileSync } from "node:fs"; const x = JSON.parse(readFileSync(0, "utf8"));
@@ -1141,7 +1250,36 @@ class TheBoardsOwnCode(Case):
                 for x in boards for y in boards]
         self.assertEqual(events, mine)
         seen = {e["what"] for x in mine for e in x}
-        self.assertEqual(len(seen), 19, seen)
+        self.assertEqual(len(seen), 22, seen)
+
+    def test_same_waits(self):
+        """Dates as typed, a card's line, and what counts as due: the board and the command agree."""
+        cli = load_cli()
+        monday = "2026-12-21"
+        days = {  # typed: what it means on Monday 21 Dec 2026
+            "2027-01-05": "2027-01-05", " 2020-02-29 ": "2020-02-29", "2027-02-29": None, "2027-1-5": None, "5 jan": "2027-01-05", "Jan 5": "2027-01-05", "5january": "2027-01-05",
+            "21 dec": monday, "20 dec": "2027-12-20", "31 DEC": "2026-12-31", "sept 1": "2027-09-01", "29 feb": "2028-02-29", "31 feb": None, "0 jan": None, "5 ja": None, "5 janx": None,
+            "today": monday, "Tomorrow": "2026-12-22", "mon": "2026-12-28", "tuesday": "2026-12-22", "thurs": "2026-12-24", "sun": "2026-12-27", "su": None, "sundays": None,
+            "+3d": "2026-12-24", "+2w": "2027-01-04", "+ 3d": None, "+0d": monday, "+11 D": "2027-01-01", "3d": None, "-3d": None, "+3m": None, "": None, "someday": None, "5 jan 2028": None, "none": None}
+        now = int(time.time() * 1000)
+        at = lambda n: (datetime.date.today() + datetime.timedelta(days=n)).isoformat()
+        board = {"columns": [{"id": "todo", "name": "To do"}, {"id": "w", "name": "waiting"}, {"id": "done", "name": "Done"}], "archive": [], "tasks": [
+            task("x", "x", col, wait=w, **more) for col in ("todo", "w", "done") for more in ({}, {"archived": 1}) for w in (
+                None, 5, [], {}, {"for": "a\tb\x1b"}, {"for": "a", "since": now - 3 * 3600000 - 9000, "until": at(0)}, {"for": "a", "since": "x", "until": at(-1)}, {"for": "a", "since": now + 99999, "until": at(400)},
+                {"for": 5, "since": 1, "until": at(1)}, {"for": "", "since": 1, "until": at(0)}, {"for": "", "since": True, "until": at(-20)}, {"for": "", "until": "2026-02-30"})]}
+        js = """import { parseDay, waitOf, waitParts, isDue, dayOf } from "./mod/wait.js"; import { readFileSync } from "node:fs";
+            const x = JSON.parse(readFileSync(0, "utf8")); const now = Date.now();
+            console.log(JSON.stringify([x.days.map((d) => parseDay(d, x.monday)), x.board.tasks.map((t) => [waitOf(t), waitParts(x.board, t, now).filter(Boolean).join(" · "), isDue(x.board, t, dayOf(now))])]));"""
+        with open(os.path.join(self.root, "waits.mjs"), "w") as f:
+            f.write(js)
+        r = subprocess.run([NODE, "waits.mjs"], cwd=self.root, env=self.env, input=json.dumps({"days": list(days), "monday": monday, "board": board}),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        theirs, cards = json.loads(r.stdout)
+        self.assertEqual(dict(zip(days, theirs)), days)
+        self.assertEqual({d: cli.parse_day(d, monday) for d in days}, days)
+        self.assertEqual(cards, [[cli.wait_of(t), cli.wait_line(board, t), cli.is_due(board, t, cli.today())] for t in board["tasks"]])
+        self.assertIn("a · waiting 3h · check today", [c[1] for c in cards])
 
     def test_same_format(self):
         self.board(tasks=[task("t-1", "é ☃ \U0001f600 \u2028 \x7f \\ \" / \t", agents=[], extra={}, n=[1, 2.5, {"a": None}])])
@@ -1198,7 +1336,7 @@ class TheBoardsOwnCode(Case):
         refused = 30 - len(saved) + sum(code != 0 for _i, code, _e in done)
         self.assertLess(refused, 45)
         self.assertEqual(sorted(os.listdir(self.dir)), ["backups", "board.json", "log.jsonl"])
-        self.assertLessEqual(len(os.listdir(os.path.join(self.dir, "backups"))), 50)
+        self.assertLessEqual(len(os.listdir(os.path.join(self.dir, "backups"))), 52)  # 50, and the first of the day (two at midnight)
 
 
 if __name__ == "__main__":

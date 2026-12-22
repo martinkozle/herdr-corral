@@ -21,7 +21,7 @@ current status and notes; read it too if it exists.
   patches this process (`mock`, the environment) is marked `@alone`. The lock,
   the file format, the backups, the log and the comparison behind it exist
   twice, in `store.js` and in `bin/corral`, as do a link's tidy form and label
-  (`cache.js`): change both.
+  (`cache.js`) and a card's wait, its dates and wording (`wait.js`): change both.
 - Look at the result with `herdr-app shot`. Don't press keys or move the
   mouse in someone's open window: ask them to try interactions, and say
   plainly what you couldn't verify.

@@ -4,6 +4,7 @@
 import { appHome, readTextFile, writeTextFile, exec, checking } from "herdr";
 
 import { tidyUrl } from "./cache.js";
+import { waitOf } from "./wait.js";
 
 export const SCHEMA = 1;
 export const DIR = () => `${appHome()}/corral`;
@@ -15,10 +16,11 @@ const LOCK_WAIT = 3000;   // ms to wait for it before giving up
 const LOCK_STALE = 15000; // ms after which its holder is taken for dead (it's held for milliseconds)
 // Clearing a dead holder's lock takes a second lock, one at a time: see takeOver.
 const GUARD = () => `${LOCK()}.takeover`;
-// Every save first copies the version it replaces here; the newest KEEP stay. Undo only reaches changes
+// Every save copies the version it replaced here; oldBackups says which stay. Undo only reaches changes
 // made since this window opened; anything older is undone by hand (or by an agent) from these.
 export const BACKUPS = () => `${DIR()}/backups`;
 const KEEP = 50;
+const KEEP_DAYS = 30;
 // What changed and who did it, a line each: see "the log" below.
 const LOG = (old) => `${DIR()}/log${old ? ".1" : ""}.jsonl`;
 const LOG_MAX = 512 * 1024; // put aside as log.1.jsonl past this, replacing the one before: two of them, 1 MiB
@@ -26,12 +28,20 @@ const LOG_LINE = 4000;      // bytes in one write, so lines written at the same 
 const UNDO = 50; // undo steps kept in memory (this window only)
 
 const DEFAULT_COLUMNS = [
-  ["todo", "To do"], ["doing", "In progress"], ["review", "Review"],
-  ["others", "Waiting on others"], ["build", "Waiting on build"],
-  ["parked", "Parked"], ["done", "Done"],
+  ["todo", "To do"], ["doing", "In progress"], ["others", "Waiting"], ["parked", "Parked"], ["done", "Done"],
 ].map(([id, name]) => ({ id, name }));
 
 export const newId = (p) => `${p}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+
+// Which backups to drop: all but the newest KEEP and the first of each of the last KEEP_DAYS (UTC) days that have
+// one. A day's first is the board as the days before left it, so an agent's burst of changes can't push that out.
+export function oldBackups(files) {
+  const names = files.filter((f) => /^board-.*\.json$/.test(f)).sort();
+  const firsts = new Map();
+  for (const f of names) { const day = f.slice(6, 16); if (!firsts.has(day)) firsts.set(day, f); }
+  const keep = new Set([...names.slice(-KEEP), ...[...firsts.values()].slice(-KEEP_DAYS)]);
+  return names.filter((f) => !keep.has(f));
+}
 
 export function emptyBoard() {
   return { schema: SCHEMA, columns: DEFAULT_COLUMNS.map((c) => ({ ...c })), tasks: [], archive: [], prefs: { confirmDone: true } };
@@ -155,6 +165,7 @@ export function snapshot(board, fresh = null) {
     columns: board.columns.map((c) => ({ id: c.id, name: c.name ?? null })),
     tasks: new Map(board.tasks.map((t) => [t.id, {
       title: t.title ?? "", notes: t.notes || "", column: t.column ?? null, links: taskLinks(t),
+      wait: waitOf(t) && { for: waitOf(t).for, until: waitOf(t).until },
       agents: rowsOf(t).filter((a) => !fresh || a.address !== fresh).map((a) => ({ address: a.address, name: a.name ?? null, session: a.session ?? null })),
     }])),
     archive: new Map(archived(board).map((t) => [t.id, { title: t.title ?? "", archived: t.archived ?? null, deleted: t.deleted ?? null }])),
@@ -188,6 +199,12 @@ export function differences(old, now) {
     if (was.notes !== t.notes) event(!was.notes || t.notes.startsWith(`${was.notes.replace(/\n+$/, "")}\n`) ? "note_added" : "notes_edited", id);
     for (const url of t.links) if (!was.links.includes(url)) event("linked", id, { url });
     for (const url of was.links) if (!t.links.includes(url)) event("unlinked", id, { url });
+    // The reason's own text isn't in an event: the log never has it.
+    if (!was.wait !== !t.wait) event(t.wait ? "wait_set" : "wait_cleared", id, { to: t.wait?.until ?? null });
+    else if (t.wait && (was.wait.for !== t.wait.for || was.wait.until !== t.wait.until)) {
+      const day = was.wait.until !== t.wait.until;
+      event("wait_changed", id, { from: day ? was.wait.until : null, to: day ? t.wait.until : null });
+    }
     const gone = was.agents.filter((a) => !t.agents.some((x) => x.address === a.address));
     for (const a of t.agents) {
       if (was.agents.some((x) => x.address === a.address)) continue;
@@ -219,7 +236,7 @@ export function differences(old, now) {
 
 // ---- the log: one line for each change saved, here and by the corral command (which `corral log` reads) ----
 
-const LOG_KEYS = ["what", "task", "title", "from", "to", "url", "agent", "name"]; // never a note's text
+const LOG_KEYS = ["what", "task", "title", "from", "to", "url", "agent", "name"]; // never a note's text, or what a card waits for
 const logLine = (e, more) => JSON.stringify({ ...more, ...Object.fromEntries(LOG_KEYS.filter((k) => e[k] != null).map((k) => [k, clipped(e[k], k === "url" ? 1000 : 200)])) });
 
 // Who made the change that led from board a to b, for one of its tasks: the agent its mark names, else the
@@ -555,7 +572,7 @@ export class Store {
     await exec("sh", ["-c", '[ "$(wc -c < "$1")" -gt "$3" ] && mv -f "$1" "$2"', "sh", LOG(), LOG(true), String(LOG_MAX)]).catch(() => {});
   }
 
-  // Keeps the replaced version as backups/board-<time>.json, then drops all but the newest KEEP.
+  // Keeps the replaced version as backups/board-<time>.json, then drops the old ones (oldBackups).
   // A failed backup never fails the save.
   async backup(text) {
     try {
@@ -563,7 +580,7 @@ export class Store {
       const stamp = new Date().toISOString().replace(/[:.]/g, "-");
       await writeTextFile(`${BACKUPS()}/board-${stamp}.json`, text, null);
       const list = await exec("ls", ["-1", BACKUPS()]);
-      const old = list.stdout.split("\n").filter((f) => /^board-.*\.json$/.test(f)).sort().slice(0, -KEEP);
+      const old = oldBackups(list.stdout.split("\n"));
       if (old.length) await exec("rm", ["-f", ...old.map((f) => `${BACKUPS()}/${f}`)]);
     } catch (_e) { /* best effort */ }
   }

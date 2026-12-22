@@ -8,14 +8,15 @@ small mods. Each mod works on its own.
 
 - **Corral Board** (`corral-board/`): your own columns and tasks; each
   task holds its agents with their Herdr status, a Claude prompt-cache
-  countdown and the PR and Jira links they printed, and its own links; an Inbox of agents not on a task
+  countdown and the PR and Jira links they printed, its own links, and what it
+  waits for with a day to check again (due cards show up in a "Check now" row); an Inbox of agents not on a task
   yet; drag and drop; launch an agent from a task (optionally in a new git
   worktree) or resume an ended Claude or Codex one, here or on another
   machine; undo, redo and an archive view; keyboard-driven too (`?` on the board).
 - **Corral layout** (`layouts/corral.json`): Herdr's main window with the
   board one key (`cmd-shift-k`) or one click away.
 
-Status: `0.1.20`, in daily use. Built on herdr-app 0.1.20. Not yet tried: a
+Status: `0.1.21`, in daily use. Built on herdr-app 0.1.20. Not yet tried: a
 Claude agent on another machine (its cache countdown and resume; Codex there
 works).
 
@@ -48,7 +49,8 @@ other agents for other tasks.
 corral ls                               # tasks by column, with their agents' status
 corral me                               # the task of the agent that runs it
 corral note me "PR is up, waiting for review"
-corral move me Review
+corral move me Waiting --for "Ana: review PR 12" --until fri   # what it waits for, when to check
+corral ls --due                         # cards to look at again today
 corral link me https://github.com/o/web-app/pull/12   # on the card, on purpose
 corral start "Fix login" "Look at the login bug"   # a new agent, in a new tab
 corral changes                          # what is different since it last asked
@@ -81,8 +83,8 @@ agents on the board). `ln`, `readlink`, `sh`, `cat` and `mv` handle the lock fil
 two saves apart and the log. It reads Codex's `~/.codex/sessions/` too. It reads Claude Code's
 `~/.claude/sessions/` and `~/.claude/projects/` (for the cache countdown and
 resume) and keeps its data in `~/.config/herdr-app/corral/` (`board.json`,
-its last 50 versions in `backups/`, `log.jsonl` with who changed what (never a
-note's text), and `board.lock` during a save). Its only network use: if GitHub's
+its last 50 versions and the first of each day for 30 days in `backups/`, `log.jsonl` with who changed what (never a
+note's text or what a card waits for), and `board.lock` during a save). Its only network use: if GitHub's
 `gh` is installed and logged in, it asks GitHub (as you) every few minutes
 whether the board's github.com PRs are open, draft, merged or closed.
 The `corral` command runs only `hc`, `herdr-app` and `ps`, reads the same Claude

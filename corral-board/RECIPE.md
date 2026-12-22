@@ -8,14 +8,14 @@ anywhere in Herdr wait in an Inbox until you give them a task.
 
 ![Corral Board](preview.png)
 
-Built and used on herdr-app 0.1.20 / hc 0.1.23 (build `0.1.20`).
+Built and used on herdr-app 0.1.20 / hc 0.1.23 (build `0.1.21`).
 
 ## What you see
 
 One full-size view on `canvas`, top to bottom:
 
 - **Header** (40px, `chrome`, bottom `border`): "Corral" (13px semibold), the
-  build (`0.1.20`, 10.5px `dim`), a ⌨ mark (`accent` while the board has the
+  build (`0.1.21`, 10.5px `dim`), a ⌨ mark (`accent` while the board has the
   keyboard, faint `dim` when a click is needed first), the filter field
   (180px, "Filter tasks ( / )": its key is in the placeholder), then on the right "+ Task", "?" (lit
   while the key help shows), and "← Terminals" (corral layout) or "Close"
@@ -25,7 +25,12 @@ One full-size view on `canvas`, top to bottom:
   `dim`), then one chip per such agent, soonest expiry first: space tile, the
   task's name (else the agent's), status, cache badge. A click goes to the
   agent.
-- **Columns**, 280px wide, 10px apart, starting 10px in. Each scrolls
+- **Check now** (under Next up, the same look), only while a card's date has
+  come: "Check now", then one chip per such card, oldest date first: space tile,
+  title, its date ("check today", "was due 3 Jan (2d ago)") in `blocked`. A click selects
+  the card and scrolls to it, clearing a filter that hides it; it never moves
+  the card.
+- **Columns**, 320px wide, 10px apart, starting 10px in. Each scrolls
   vertically on its own; the row of columns scrolls sideways. Both scrolls
   are the board's own offsets, not native scroll areas (see Watch out). After
   a key, the selected column (or the one a moved task lands in) scrolls fully
@@ -43,16 +48,29 @@ One full-size view on `canvas`, top to bottom:
   - **Selected empty column:** a dashed `accent` box, "Empty · n to add a
     task" ("No match · esc clears the filter" while a filter is on).
   - **Inbox** is always first: no menu, no "+", can't be moved or deleted.
-- **Default columns:** To do · In progress · Review · Waiting on others ·
-  Waiting on build · Parked · Done.
-- **Task card** (`surface`, 1px `border`, radius 8, 10px padding, 6px apart;
-  `accent` border when selected):
-  - Title (13px medium, wraps), then on the right: pencil (rename), "+"
-    (launch an agent), "⋯" (Archive, Delete).
+- **Default columns:** To do · In progress · Waiting · Parked · Done.
+- **Task card** (`surface` under a layer of `foreground` at `0f` (6%), so it
+  stands out from the canvas in dark and light themes; 1px `input` border, one
+  step stronger than `border`; radius 8; 14px apart, well over the 6px between
+  a card's parts; `accent` border when selected):
+  - **Title band** across the card's full width, with its top corners
+    (`foreground` at `12` (7%) on top of the fill, 10px side and 7px top and
+    bottom padding), so each card starts with a header: the title (13px medium,
+    wraps), then on the right: pencil (rename), "+" (launch an agent), "⋯"
+    (Archive, Delete). Everything below has 10px padding (8px under the band).
   - **The card's own links**, only when it has some: chips that wrap in a row
-    under the title, each with a "×" (visible while the pointer is on the card).
-  - Notes: a faint box under the title (`background` at 50%), "Add notes…"
-    when empty, the text in `muted` otherwise. Always shown.
+    under the title band, each with a "×" (visible while the pointer is on the card).
+  - **What it waits for**, only when set (11.5px, `foreground` at 80%): "Ana: re-review PR
+    12 · waiting 12d · check 5 Jan (in 14d)": the reason, how long it has waited, when to look
+    again. "check today" on the day, "check was 3 Jan (2d ago)" after it. A date alone on
+    a card outside Waiting is a deadline: "by 31 Dec (in 9d)", "due today",
+    "was due 31 Dec (yesterday)". A date over 300 days away has its year. Once **due** the date is in
+    `blocked`, semibold, and the card has a 3px `blocked` bar down its left side
+    (not animated). In Waiting without a reason: a faint "Waiting for… (w)" on
+    the selected card only (its room is always kept).
+  - Notes: a faint box under those (`background` at 50%), "Add notes…"
+    when empty, the text in `foreground` at 80% otherwise, over the box's whole width (the
+    `i` hint sits in its corner). Always shown.
   - **Who changed it:** when an agent last changed the task with the `corral`
     command, a line under the notes (10.5px `dim`): "Claude Code (t4) moved it
     from To do · 5m". It goes after 24h, or when you move the card.
@@ -66,7 +84,7 @@ One full-size view on `canvas`, top to bottom:
     - right, stacked: the status, and under it the cache badge; then "×".
   - **Ended** rows: name in `dim`, "ended" on the right. An ended Claude or
     Codex agent whose session is known instead shows "↻ resume" and a dashed
-    `input` border.
+    `border` border, fainter than the card's own.
 - **Inbox card**: a dashed-looking card (`background`, `input` border) with
   the agent's name, its icon, space tile and name, cache badge and status.
 - **Status** (as in Herdr's agents list): working = a 12px ring spinning in
@@ -132,6 +150,26 @@ One full-size view on `canvas`, top to bottom:
   closes unchanged notes and asks "Discard your changes to the note?"
   otherwise. **Click** an agent row: go to it. **Click** a "↻ resume" row:
   resume it.
+- **What a card waits for** (`w`, or a click on its line): edited in place, two
+  boxes, "Waiting for…" and "Check again on…", with Cancel and "Save ↵". Enter in
+  either saves both, ↓ and ↑ go from one to the other, clicking away saves, Esc
+  closes them unchanged and asks "Discard what you typed?" otherwise. Emptying
+  both takes it off.
+  - **Dates** as typed: `2027-01-05`, `5 jan`, `jan 5` (the next such day),
+    `today`, `tomorrow`, a weekday (the next one, never today), `+3d`, `+2w`.
+    Months and weekdays by three letters or more, any case. Under the boxes the
+    day it means ("Tue 5 Jan"). One that can't be read keeps the boxes open and
+    says so.
+  - **Into Waiting** by drag or `m` (an Inbox agent too), the card opens them at
+    once; Enter on empty boxes just closes them. `H` / `L` don't: those keys are
+    repeated to carry a card through columns.
+  - **It ends** when the card leaves Waiting for any other column, and with a move
+    to Done from anywhere. Other moves keep it (a deadline on a To do card goes
+    along). Undo brings it back; an archived card keeps it.
+  - **Waiting** is the column with id `others`, else one named "Waiting" (any
+    case); with neither, nothing asks. Older boards keep their columns.
+  - **Due** from its day on, by this computer's calendar, except in Done and the
+    archive. It turns over at midnight with the 30s check.
 - **Launch** ("+" or `a`): the card opens a form with a space and an agent
   dropdown (the task's last space; your first installed agent; or "Custom
   command…", a command field remembered for next time), and a first-message
@@ -291,7 +329,7 @@ One full-size view on `canvas`, top to bottom:
     number.
   - **Take one off:** its "×", or `p` on the card, `x`, then its number. `p` and
     a number opens it. Both are undo steps.
-- **Filter:** shows tasks whose title, notes or agent names contain the text,
+- **Filter:** shows tasks whose title, notes, reason for waiting or agent names contain the text,
   and Inbox entries whose name does.
 - **Keys** (only while the board has the keyboard; text fields take every key):
 
@@ -308,6 +346,7 @@ One full-size view on `canvas`, top to bottom:
   | `c` | the column's menu (its letters pick, `esc` closes) |
   | `e` | rename the card (an Inbox entry: make it a task, which is then selected) |
   | `i` | edit the card's notes |
+  | `w` | what the card waits for, and when to check again (in an open launch form: a new worktree) |
   | `a` | launch an agent from the card |
   | `enter` | pick one of the card's agents: `j` `k` move, `enter` goes to it or resumes it, `1`–`9` open its links, `p` then `1`–`9` keeps one on the card (again: takes it off), `a` opens the launch form, `d`/`x` take it off the task, anything else leaves (only `h` `l` carry on) |
   | `t` | on an Inbox agent: add it to an existing task. Move to the task with the usual keys; `enter` adds it, `esc` cancels (the bottom bar says so) |
@@ -366,13 +405,15 @@ One full-size view on `canvas`, top to bottom:
   | Command | What it does |
   |---|---|
   | `corral ls [--column C] [--link TEXT] [--stale DAYS] [--activity] [--talk]`, `show <task> [--talk]`, `me`, `columns` | read; `me` is the task of the terminal it runs in. `--link` finds a card by an issue key, a URL or a PR (`web-app#12`), whole names only |
+  | `corral ls --due` | cards whose date has come, oldest first (goes with the other options) |
   | `corral ls --archive` | archived and deleted tasks |
   | `corral inbox` | running agents on no task, as the Inbox shows them |
   | `corral changes [--as NAME] [--peek]` | what is different since this reader last asked |
   | `corral log [task] [--since 2d] [--limit N]` | who changed what, newest first |
   | `corral add "Title" [--column C] [--note TEXT] [--link URL]… [--space S]` | a new task, last in the column (default: the first column) |
   | `corral note <task> TEXT` | adds to the notes on a new line; `-` reads stdin |
-  | `corral move <task> <column>` | to the end of that column |
+  | `corral move <task> <column> [--for "REASON"] [--until DATE]` | to the end of that column; the two options only into Waiting |
+  | `corral wait <task> ["REASON"] [--until DATE] [--clear]` | what it waits for and when to check again; a part not given stays, `--until none` takes the date off. It doesn't move the card, and says so when that isn't in Waiting |
   | `corral link <task> <url>…`, `corral unlink <task> <url>` | the card's own links |
   | `corral rename <task> "Title"`, `corral archive <task>`, `corral restore <task>` | as on the board. Archiving is refused while an agent works on the task, unless `--force` |
   | `corral start <task> [MESSAGE] [--agent CMD] [--space S] [--cwd DIR] [--bare]` | starts an agent for the task, as Launch does, in a tab at the end of the space; you stay where you are |
@@ -383,6 +424,7 @@ One full-size view on `canvas`, top to bottom:
   matches), a column by id or name. It never deletes a task or replaces notes. It
   refuses to write a board with a newer schema or broken JSON, one past 1 MiB,
   and while the board is in demo mode.
+  - In its JSON a task has `wait` (`{ for, since, until }` or null) and `due`.
   - In its JSON a task's `links` are the card's own; the ones an agent printed
     are that agent's `mentioned`.
   - `start` with a message adds a block after it: the card's title, id and links,
@@ -400,7 +442,8 @@ One full-size view on `canvas`, top to bottom:
   - `changes` compares the board with the snapshot it kept for this reader: the
     caller's task, else its terminal (with the time it was made, as addresses are
     used again), or the `--as` name. Tasks, columns, notes, links, agents and
-    their states; not sessions, folders, mentioned links or the order in a column.
+    their states, what a card waits for; not sessions, folders, mentioned links or
+    the order in a column.
     The first time there is nothing to compare with. `--peek` doesn't count as
     having asked.
 
@@ -408,7 +451,7 @@ One full-size view on `canvas`, top to bottom:
 
 - **Folder** `mods/corral-board/` once installed (in this repo:
   `corral-board/mods/corral-board/`): `main.js` (the view), `store.js` (load,
-  migrate, save, backups), `cache.js` (Claude cache), `codex.js` (Codex sessions), `gh.js` (PR states), `mod.json` `{ "place":
+  migrate, save, backups), `cache.js` (Claude cache), `codex.js` (Codex sessions), `gh.js` (PR states), `wait.js` (what a card waits for, dates), `mod.json` `{ "place":
   "none", "title": "Corral Board", "focusable": true, "overlay": { "kind":
   "window", "width": 0.9, "height": 0.85 } }`, `jsconfig.json` (`checkJs`).
   Plain JavaScript, no npm packages, no bundler.
@@ -424,7 +467,9 @@ One full-size view on `canvas`, top to bottom:
   `readTextFile`, written under the lock with `writeTextFile(path, text,
   expected)` (refused when stale: reload, re-apply, retry up to 3 times),
   watched with `watchFolder`. Before each save the replaced version goes to
-  `corral/backups/board-<UTC time>.json`; the newest 50 are kept. Not inside
+  `corral/backups/board-<UTC time>.json`. Kept: the newest 50, and the first
+  of each of the last 30 days (UTC) that have one, which is the board as the
+  days before left it (an agent's triage can use up 50 in minutes). Not inside
   the mod folder: a write there would reload the mod.
 
   ```json
@@ -437,6 +482,8 @@ One full-size view on `canvas`, top to bottom:
                     "space": "spfa98…", "started": 1793614046059,
                     "session": "531369f2-…", "cwd": "/Users/me/dev/app" } ],
       "links": [ "https://github.com/o/web-app/pull/12" ],
+      "wait": { "for": "Ana: re-review PR 12", "since": 1793614046059,
+                "until": "2027-01-05" },
       "by": { "who": "Claude Code", "address": "t4", "at": 1793614046059,
               "what": "moved from To do" } } ],
     "archive": [],
@@ -448,6 +495,10 @@ One full-size view on `canvas`, top to bottom:
   load, a lower `schema` runs each migration in turn; a higher one shows the
   board read-only with a banner and never writes. `links` (the card's own) is left out when there are none. What
   isn't a web link in there, or isn't a task in `archive`, is left alone and stays.
+  `wait` is left out when there is none; `for` may be "" (a date alone), `until`
+  null. `since` is when this reason was set: a new date keeps it. A value that
+  can't be read counts as none and stays in the file. `updated` doesn't change
+  with it.
   `resuming` (`<ms epoch>:<random>`) is on an agent's row while it is resumed: written
   under the lock before the new terminal is asked for, gone with the new address or a
   failure, void after 90s. It is bookkeeping: no undo step, no log line. `by` is set by each `corral`
@@ -474,14 +525,15 @@ One full-size view on `canvas`, top to bottom:
   `corral` after a save: `{ at, by, what, task, title, from, to, url, agent, name }`,
   the last ones where they apply. `by` is `"person"` or `{ who, address }`. An undo
   or redo has the changes it made and `undid` or `redid`: whose change that was
-  (`null`: not known). It says that notes changed, never what they say. A save that
+  (`null`: not known). It says that notes changed, never what they say; the same for what a card waits
+  for (`wait_set`, `wait_changed`, `wait_cleared`), whose date it does have. A save that
   changes several things has a line for each; one that changes nothing it follows
   ("Don't ask again", say) has none. Not in it: the board's own bookkeeping, edits of the
   file by hand, changes by boards from before the log, and one cut off right after
   its save (the window closed, a crash). Lines that can't be read are skipped.
   - Both compare the board before and after (`snapshot`, `differences`; the same in
-    `store.js` and `bin/corral`, and what `corral changes` uses). An agent just
-    started counts as new even when the 30s check added its row first.
+    `store.js` and `bin/corral`, as are the dates and wording of `wait.js`; what
+    `corral changes` uses). An agent just started counts as new even when the 30s check added its row first.
   - Lines written at the same moment don't mix: each write is one `write` of at most
     4000 bytes to a file opened for appending. `corral` does that itself, the board
     with `sh -c 'cat >> "$2" <<EOF…'` and the text as an argument, never as shell
@@ -562,7 +614,8 @@ For screenshots (`preview.png`) without your own tasks. With
 file instead: `{ board, spaces: [{ id, name, color }], agents: [{ address,
 task?, title, app, space, status, cache?: { min, ttl } }] }`. Agents with a
 `task` sit in it as live rows, the others in the Inbox; cache badges count
-down from `min`. Program icons are borrowed from a running agent of the
+down from `min`. A task's `wait` is `{ for, days, in }` there: waiting for `days`,
+to check `in` days from now (0: due), so it never goes stale. Program icons are borrowed from a running agent of the
 same app. Nothing is saved, labelled or polled, and the real `board.json`
 isn't read. `scripts/demo-board.json` (at the repo root) is the one used for the preview: copy
 it to `corral/demo.json`, reload the mod, screenshot, delete the file,
@@ -587,6 +640,14 @@ reload again.
   a blur handler that read those saved the wrong box and closed the new one.
   Bind each handler to its own editor object, and after a box was just given
   the keyboard (`focusBox`), don't take it back for the board.
+- **Two boxes that belong together:** going from one to the other is a blur too,
+  and mustn't save. Which box has the keyboard now is known only a moment later,
+  so the blur looks again after 30ms, counted as a save under way (or a closing
+  popup would lose the text).
+- **Asking on a card that is still being moved:** opened only once the move was
+  saved, the box would miss the first letters, and those are board keys. It opens
+  at once, on a card that may not be there yet, and closes (its text kept) if the
+  move fails.
 - **A new box doesn't scroll to its cursor.** A rename box opened on a long
   name had the cursor at the end but showed the start: a text box scrolls to
   its cursor only when the cursor moves after the box is drawn. Opening a
@@ -595,7 +656,8 @@ reload again.
 - **The drop line takes no room.** A line inserted between cards pushed the
   card under the mouse down, out from under it, which moved the line, which
   moved the card back: it flickered. It is drawn absolute over the gap, and
-  the gaps keep the last drop spot.
+  the gaps keep the last drop spot. A pointer coming into a gap from another
+  column has none: it gets that gap, not the column's end.
 - **A bad read must not end in a write.** A parse error sets read-only; a
   good read clears it, and a save whose retry reloads into read-only stops
   (else it wrote the old board over a half-saved hand edit).
@@ -759,7 +821,7 @@ reload again.
 ## Done when
 
 - `herdr-app check mods/corral-board` passes and the header shows the build.
-- A new board shows Inbox plus the seven default columns; running agents are
+- A new board shows Inbox plus the five default columns; running agents are
   in the Inbox.
 - Column "+" shows a draft card: Enter adds the task at the top, selected, Esc
   adds nothing; the task survives a Herdr restart.
@@ -780,9 +842,13 @@ reload again.
 - Enter saves notes; Shift+Enter adds one line break; Esc on changed notes
   asks first.
 - Deleting a non-empty column is refused; Clear empties Done into `archive`.
-- Every save adds a file to `corral/backups/`; never more than 50.
+- Every save adds a file to `corral/backups/`; the newest 50 stay, and the
+  first of each of the last 30 days that have one.
 - `corral move <task> done` in a terminal moves the card at once, the card says
   who did it, and one `u` puts it back.
+- A card dropped on Waiting asks what for; "Ana: logo" and `today` show on it in
+  the blocked color, in Check now and in `corral ls --due`; moved to Done, all
+  of it is gone, and `u` brings it back.
 - With `ln -s "x:$(date +%s)000:me" corral/board.lock`, a move on the board
   doesn't happen and the bottom bar says the board was busy; 15s later it works.
 - `python3 -m unittest discover tests` passes.
