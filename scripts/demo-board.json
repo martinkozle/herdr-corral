@@ -11,16 +11,8 @@
     "name": "In progress"
    },
    {
-    "id": "review",
-    "name": "Review"
-   },
-   {
     "id": "others",
-    "name": "Waiting on others"
-   },
-   {
-    "id": "build",
-    "name": "Waiting on build"
+    "name": "Waiting"
    },
    {
     "id": "parked",
@@ -92,34 +84,27 @@
     ]
    },
    {
-    "id": "t-search",
-    "title": "Paginate search results",
+    "id": "t-rel",
+    "title": "Release 2.4.0",
     "notes": "",
-    "column": "review",
+    "column": "others",
     "space": "s-web",
     "created": 1793604893746,
     "updated": 1793709293746,
     "agents": [
      {
-      "address": "d-search",
+      "address": "d-rel",
       "app": "codex",
-      "name": "Paginate search results",
+      "name": "Release 2.4.0",
       "space": "s-web",
-      "started": 1793705693746,
-      "links": [
-       "https://github.com/acme/web-app/pull/398",
-       "https://github.com/acme/web-app/pull/405"
-      ]
-     },
-     {
-      "address": "d-search-old",
-      "app": "claude-code",
-      "name": "Search API cursor design",
-      "space": "s-api",
-      "started": 1793705693746,
-      "session": "demo"
+      "started": 1793705693746
      }
-    ]
+    ],
+    "wait": {
+     "for": "Release build",
+     "days": 1,
+     "in": 0
+    }
    },
    {
     "id": "t-pg",
@@ -145,27 +130,41 @@
     }
    },
    {
-    "id": "t-rel",
-    "title": "Release 2.4.0",
+    "id": "t-search",
+    "title": "Paginate search results",
     "notes": "",
-    "column": "build",
+    "column": "others",
     "space": "s-web",
     "created": 1793604893746,
     "updated": 1793709293746,
     "agents": [
      {
-      "address": "d-rel",
+      "address": "d-search",
       "app": "codex",
-      "name": "Release 2.4.0",
+      "name": "Paginate search results",
       "space": "s-web",
-      "started": 1793705693746
+      "started": 1793705693746,
+      "links": [
+       "https://github.com/acme/web-app/pull/398"
+      ]
+     },
+     {
+      "address": "d-search-old",
+      "app": "claude-code",
+      "name": "Search API cursor design",
+      "space": "s-api",
+      "started": 1793705693746,
+      "session": "demo"
      }
     ],
     "wait": {
-     "for": "Release build",
-     "days": 1,
-     "in": 0
-    }
+     "for": "Ana: review PR 405",
+     "days": 2,
+     "in": 1
+    },
+    "links": [
+     "https://github.com/acme/web-app/pull/405"
+    ]
    },
    {
     "id": "t-vec",
